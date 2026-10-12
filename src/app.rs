@@ -1,12 +1,14 @@
 //! CanvasForge application: window, UI panels, canvas viewport, stroke loop.
 //! Targets eframe/egui 0.36 (Panel + MenuBar + App::ui API).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions, Vec2};
+use uuid::Uuid;
 
-use crate::brush::{build_dabs, default_presets, BrushConfig, BrushPreset, BrushTool};
+use crate::brush::{build_dabs, default_presets, BrushConfig, BrushPreset, BrushTip, BrushTool};
 use crate::common::{ForgeError, IRect};
 use crate::document::{BelowCache, BlendMode, Document};
 use crate::history::UndoStack;
@@ -124,6 +126,13 @@ struct MoveOp {
     dy: f32,
 }
 
+/// Cached layer thumbnail for the Layers panel.
+struct ThumbEntry {
+    gen: u64,
+    tex: TextureHandle,
+    size: Vec2,
+}
+
 pub struct CanvasForgeApp {
     doc: Document,
     history: UndoStack,
@@ -138,9 +147,17 @@ pub struct CanvasForgeApp {
     fit_requested: bool,
 
     texture: Option<TextureHandle>,
-    composite: Vec<u8>,
-    composite_dirty: bool,
+    /// Opaque checker-baked full-canvas image; mirrors `texture`.
+    display: Vec<u8>,
+    display_dirty: bool,
+    /// Unclamped dirty region awaiting partial patch (cleared by full refresh).
+    pending_rect: Option<IRect>,
     below_cache: BelowCache,
+    /// Perf overlay (EMA milliseconds + build tag).
+    perf: bool,
+    perf_frame_ms: f32,
+    perf_comp_ms: f32,
+    perf_tex_ms: f32,
 
     active_stroke: Option<ActiveStroke>,
     shape_draft: Option<ShapeDraft>,
@@ -150,6 +167,12 @@ pub struct CanvasForgeApp {
     clipboard: Option<Clipboard>,
     move_op: Option<MoveOp>,
     active_preset: Option<String>,
+    /// Imported brush tips (PNG stamps), persisted under the data dir.
+    tips: Vec<BrushTip>,
+    /// Layer thumbnail cache: layer id -> rendered thumb.
+    thumbs: HashMap<Uuid, ThumbEntry>,
+    /// Active tip preview: (tip name, texture).
+    tip_tex: Option<(String, TextureHandle)>,
     cursor_canvas: Option<(f32, f32)>,
     last_pressure: Option<f32>,
     panning: bool,
@@ -167,6 +190,9 @@ pub struct CanvasForgeApp {
     new_bg_white: bool,
     confirm_pending: Option<String>,
     rename_target: Option<usize>,
+    /// Set once the user confirms exit (with or without saving) so the
+    /// close-request interceptor below stops re-cancelling the shutdown.
+    exit_confirmed: bool,
 
     last_autosave: Instant,
     autosave_interval: Duration,
@@ -183,6 +209,7 @@ impl CanvasForgeApp {
 
         let doc = Document::new(1920, 1080).expect("default dims valid");
         let composite = doc.composite();
+        let display = composite_over_checker(&composite, doc.width, doc.height);
         let mut app = Self {
             doc,
             history: UndoStack::new(),
@@ -195,9 +222,14 @@ impl CanvasForgeApp {
             pan: Vec2::ZERO,
             fit_requested: true,
             texture: None,
-            composite,
-            composite_dirty: true,
+            display,
+            display_dirty: true,
+            pending_rect: None,
             below_cache: BelowCache::default(),
+            perf: true,
+            perf_frame_ms: 0.0,
+            perf_comp_ms: 0.0,
+            perf_tex_ms: 0.0,
             active_stroke: None,
             shape_draft: None,
             shape_fill: false,
@@ -206,12 +238,15 @@ impl CanvasForgeApp {
             clipboard: None,
             move_op: None,
             active_preset: None,
+            tips: load_tips(),
+            thumbs: HashMap::new(),
+            tip_tex: None,
             cursor_canvas: None,
             last_pressure: None,
             panning: false,
             current_path: None,
             recent: load_recent(),
-            status: "Ready. Draw with left mouse. Middle-drag to pan, Ctrl+wheel to zoom.".into(),
+            status: "Ready. Draw with left mouse. Middle-drag to pan, wheel to zoom.".into(),
             error: None,
             show_welcome: true,
             show_shortcuts: false,
@@ -222,6 +257,7 @@ impl CanvasForgeApp {
             new_bg_white: false,
             confirm_pending: None,
             rename_target: None,
+            exit_confirmed: false,
             last_autosave: Instant::now(),
             autosave_interval: Duration::from_secs(60),
             frame_count: 0,
@@ -248,30 +284,88 @@ impl CanvasForgeApp {
     }
 
     fn mark_composite_dirty(&mut self) {
-        self.composite_dirty = true;
+        self.display_dirty = true;
+        self.pending_rect = None;
     }
 
-    fn refresh_composite(&mut self, ctx: &egui::Context) {
-        if !self.composite_dirty {
+    /// Mark a (possibly unclamped) canvas region for partial display refresh.
+    /// Strokes and selection moves use this so frames cost ∝ dirty area.
+    fn mark_display_rect(&mut self, rect: IRect) {
+        if rect.is_empty() {
             return;
         }
-        self.composite = self.doc.composite_cached(&mut self.below_cache);
-        // Bake the transparency checkerboard into the *display* image so it
-        // always covers the full canvas exactly (no tile caps, no seams).
-        // The document composite itself keeps its alpha; sampling and export
-        // are unaffected.
-        let display = composite_over_checker(&self.composite, self.doc.width, self.doc.height);
-        let img = ColorImage::from_rgba_unmultiplied(
-            [self.doc.width as usize, self.doc.height as usize],
-            &display,
-        );
-        match &mut self.texture {
-            Some(t) => t.set(img, TextureOptions::NEAREST),
-            None => {
-                self.texture = Some(ctx.load_texture("canvas", img, TextureOptions::NEAREST));
+        self.pending_rect = Some(match self.pending_rect {
+            Some(b) => b.union(&rect),
+            None => rect,
+        });
+    }
+
+    fn refresh_display(&mut self, ctx: &egui::Context) {
+        if self.display_dirty {
+            let t0 = Instant::now();
+            let comp = self.doc.composite_cached(&mut self.below_cache);
+            // Bake the transparency checkerboard into the *display* image so
+            // it always covers the full canvas exactly (no tile caps, seams).
+            // Sampling and export use the document composite (unaffected).
+            self.display = composite_over_checker(&comp, self.doc.width, self.doc.height);
+            let img = ColorImage::from_rgba_unmultiplied(
+                [self.doc.width as usize, self.doc.height as usize],
+                &self.display,
+            );
+            let t1 = Instant::now();
+            match &mut self.texture {
+                Some(t) => t.set(img, TextureOptions::NEAREST),
+                None => {
+                    self.texture = Some(ctx.load_texture("canvas", img, TextureOptions::NEAREST));
+                }
+            }
+            let t2 = Instant::now();
+            self.perf_comp_ms = ema(
+                self.perf_comp_ms,
+                t1.duration_since(t0).as_secs_f32() * 1000.0,
+            );
+            self.perf_tex_ms = ema(
+                self.perf_tex_ms,
+                t2.duration_since(t1).as_secs_f32() * 1000.0,
+            );
+            self.pending_rect = None;
+            self.display_dirty = false;
+        } else if let Some(r) = self.pending_rect.take() {
+            // Partial path: re-composite + re-upload only the dirty rect.
+            let t0 = Instant::now();
+            if let Some((c, raw)) = self.doc.composite_region(&r) {
+                let patch = bake_patch(&raw, &c);
+                // Mirror into the display buffer.
+                for ry in 0..c.h {
+                    let dy = ((c.y + ry as i32) as usize) * self.doc.width as usize * 4
+                        + c.x as usize * 4;
+                    let sy = ry as usize * c.w as usize * 4;
+                    self.display[dy..dy + c.w as usize * 4]
+                        .copy_from_slice(&patch[sy..sy + c.w as usize * 4]);
+                }
+                let patch_img =
+                    ColorImage::from_rgba_unmultiplied([c.w as usize, c.h as usize], &patch);
+                let t1 = Instant::now();
+                if let Some(t) = &mut self.texture {
+                    t.set_partial(
+                        [c.x as usize, c.y as usize],
+                        patch_img,
+                        TextureOptions::NEAREST,
+                    );
+                } else {
+                    self.display_dirty = true;
+                }
+                let t2 = Instant::now();
+                self.perf_comp_ms = ema(
+                    self.perf_comp_ms,
+                    t1.duration_since(t0).as_secs_f32() * 1000.0,
+                );
+                self.perf_tex_ms = ema(
+                    self.perf_tex_ms,
+                    t2.duration_since(t1).as_secs_f32() * 1000.0,
+                );
             }
         }
-        self.composite_dirty = false;
     }
 
     fn doc_texture_ok(&self) -> bool {
@@ -328,9 +422,11 @@ impl CanvasForgeApp {
         );
         let w = self.doc.width;
         let h = self.doc.height;
+        let tip = self.brush.tip.clone();
         let layer = &mut self.doc.layers[st.layer_idx];
+        let mut local: Option<IRect> = None;
         for d in &dabs {
-            crate::brush::apply_dab(&mut layer.pixels, w, h, d);
+            crate::brush::apply_dab(&mut layer.pixels, w, h, d, tip.as_ref());
             let r = (d.size * 0.5).ceil() as i32 + 1;
             let dr = IRect::new(
                 (d.x as i32) - r,
@@ -342,12 +438,20 @@ impl CanvasForgeApp {
                 Some(b) => b.union(&dr),
                 None => dr,
             });
+            local = Some(match local {
+                Some(b) => b.union(&dr),
+                None => dr,
+            });
         }
         st.last_canvas = sm;
         st.last_pressure = pressure;
         let idx = st.layer_idx;
         self.doc.touch_layer(idx);
-        self.mark_composite_dirty();
+        // Partial display refresh: this motion's dabs only.
+        match local {
+            Some(r) => self.mark_display_rect(r),
+            None => self.mark_composite_dirty(),
+        }
     }
 
     fn end_stroke(&mut self, label: &str) {
@@ -606,6 +710,98 @@ impl CanvasForgeApp {
         self.status = "Pasted — drag with Move to place, Esc to drop selection.".into();
     }
 
+    // ---------------- brush tips ----------------
+
+    fn import_brush_tip(&mut self) {
+        let Some(path) = crate::platform::pick_brush_tip() else {
+            return;
+        };
+        if std::fs::metadata(&path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX)
+            > 8 * 1024 * 1024
+        {
+            self.error = Some("Tip file is too large (8MB max).".into());
+            return;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.error = Some(format!("Cannot read tip file: {e}"));
+                return;
+            }
+        };
+        let img = match image::load_from_memory(&bytes) {
+            Ok(i) => i.to_rgba8(),
+            Err(e) => {
+                self.error = Some(format!("Cannot decode tip image: {e}"));
+                return;
+            }
+        };
+        use image::GenericImageView;
+        let (w, h) = img.dimensions();
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Tip".into());
+        match BrushTip::from_rgba(name.clone(), w, h, &img.into_raw()) {
+            Some(tip) => {
+                // Persist the ORIGINAL bytes so reloads decode identically.
+                let dir = crate::platform::tips_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "png".into());
+                let mut dest = dir.join(format!("{name}.{ext}"));
+                let mut n = 1;
+                while dest.exists() {
+                    n += 1;
+                    dest = dir.join(format!("{name}-{n}.{ext}"));
+                }
+                if std::fs::write(&dest, &bytes).is_err() {
+                    self.error = Some("Tip loaded but could not be saved.".into());
+                }
+                self.brush.tip = Some(tip.clone());
+                if self.tips.len() < 64 {
+                    self.tips.push(tip);
+                }
+                self.tip_tex = None;
+                self.active_preset = None;
+                self.status = format!(
+                    "Tip '{name}' imported — stamps with the current brush size. PNG stamps from free tip sets work the same way."
+                );
+            }
+            None => {
+                self.error = Some(
+                    "Image has no usable mask (fully blank). Try a stamp with transparency or dark art on light background.".into(),
+                );
+            }
+        }
+    }
+
+    fn delete_tip(&mut self, name: &str) {
+        self.tips.retain(|t| t.name != name);
+        // Remove persisted source files with the same stem.
+        let dir = crate::platform::tips_dir();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.filter_map(|e| e.ok()) {
+                let p = e.path();
+                if p.file_stem()
+                    .map(|s| s.to_string_lossy() == name)
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        if self.brush.tip.as_ref().map(|t| t.name.as_str()) == Some(name) {
+            self.brush.tip = None;
+        }
+        self.tip_tex = None;
+        self.status = format!("Tip '{name}' deleted.");
+    }
+
     // ---------------- move ----------------
 
     fn begin_move(&mut self, canvas: (f32, f32)) {
@@ -634,7 +830,7 @@ impl CanvasForgeApp {
             // Cut the selection now; drag shows it floating.
             let zeros = vec![0u8; origin.w as usize * origin.h as usize * 4];
             let _ = self.doc.put_rect(idx, &origin, &zeros);
-            self.mark_composite_dirty();
+            self.mark_display_rect(origin);
             self.move_op = Some(MoveOp {
                 layer_idx: idx,
                 before_full,
@@ -713,7 +909,13 @@ impl CanvasForgeApp {
             }
         }
         self.doc.touch_layer(idx);
-        self.mark_composite_dirty();
+        match origin {
+            Some(o) => {
+                let dest = IRect::new(o.x + dx, o.y + dy, o.w, o.h);
+                self.mark_display_rect(o.union(&dest));
+            }
+            None => self.mark_composite_dirty(),
+        }
     }
 
     fn end_move(&mut self) {
@@ -768,14 +970,14 @@ impl CanvasForgeApp {
         self.doc = doc;
         self.history.clear();
         self.texture = None;
-        self.composite_dirty = true;
+        self.display_dirty = true;
         self.current_path = None;
         self.zoom = 0.5;
         self.pan = Vec2::ZERO;
         self.fit_requested = true;
         self.show_new_doc = false;
         self.status = format!("New document {w}x{h}");
-        self.refresh_composite(ctx);
+        self.refresh_display(ctx);
     }
 
     fn do_save(&mut self) -> Result<(), ForgeError> {
@@ -833,7 +1035,7 @@ impl CanvasForgeApp {
         self.doc = doc;
         self.history.clear();
         self.texture = None;
-        self.composite_dirty = true;
+        self.display_dirty = true;
         self.current_path = if ext == "cfp" {
             Some(p.to_path_buf())
         } else {
@@ -843,7 +1045,7 @@ impl CanvasForgeApp {
         self.fit_requested = true;
         self.push_recent(p.to_string_lossy().to_string());
         self.status = format!("Opened {}", p.display());
-        self.refresh_composite(ctx);
+        self.refresh_display(ctx);
         Ok(())
     }
 
@@ -880,7 +1082,7 @@ impl CanvasForgeApp {
         match self.history.undo(&mut self.doc) {
             Ok(label) => {
                 self.texture = None;
-                self.composite_dirty = true;
+                self.display_dirty = true;
                 self.status = format!("Undo: {label}");
             }
             Err(e) => self.status = e.to_string(),
@@ -891,7 +1093,7 @@ impl CanvasForgeApp {
         match self.history.redo(&mut self.doc) {
             Ok(label) => {
                 self.texture = None;
-                self.composite_dirty = true;
+                self.display_dirty = true;
                 self.status = format!("Redo: {label}");
             }
             Err(e) => self.status = e.to_string(),
@@ -901,6 +1103,41 @@ impl CanvasForgeApp {
 
 /// Checker cell size in canvas pixels for the display composite.
 const CHECKER_CELL: u32 = 16;
+
+/// Checkerboard background tone for a canvas pixel.
+fn checker_bg(x: u32, y: u32) -> u8 {
+    let check = ((x / CHECKER_CELL + y / CHECKER_CELL) % 2 == 1) as u8;
+    40 + check * 12
+}
+
+/// Exponential moving average for perf readouts.
+fn ema(prev: f32, sample: f32) -> f32 {
+    if prev <= 0.0 {
+        sample
+    } else {
+        prev * 0.85 + sample * 0.15
+    }
+}
+
+/// Bake checkerboard under straight-alpha `raw` pixels (rect-sized row-major,
+/// positioned at `rect` in canvas space). Output is opaque display pixels.
+fn bake_patch(raw: &[u8], rect: &IRect) -> Vec<u8> {
+    let mut out = vec![255u8; raw.len()];
+    for ry in 0..rect.h {
+        for rx in 0..rect.w {
+            let x = (rect.x + rx as i32) as u32;
+            let y = (rect.y + ry as i32) as u32;
+            let bg = checker_bg(x, y);
+            let si = (ry as usize * rect.w as usize + rx as usize) * 4;
+            let a = raw[si + 3] as f32 / 255.0;
+            out[si] = (raw[si] as f32 * a + bg as f32 * (1.0 - a)).round() as u8;
+            out[si + 1] = (raw[si + 1] as f32 * a + bg as f32 * (1.0 - a)).round() as u8;
+            out[si + 2] = (raw[si + 2] as f32 * a + bg as f32 * (1.0 - a)).round() as u8;
+            out[si + 3] = 255;
+        }
+    }
+    out
+}
 
 /// Blend a straight-alpha composite over a dark checkerboard for display.
 /// Output is opaque and exactly canvas-sized.
@@ -1049,6 +1286,71 @@ fn save_recent(recent: &[String]) {
     }
 }
 
+/// Load persisted brush tips (original import bytes, max 64 files / 8MB each).
+fn load_tips() -> Vec<BrushTip> {
+    let dir = crate::platform::tips_dir();
+    let mut tips = Vec::new();
+    let entries = std::fs::read_dir(&dir).ok();
+    if entries.is_none() {
+        return tips;
+    }
+    let mut names: Vec<_> = entries
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    names.sort();
+    for path in names.into_iter().take(64) {
+        if std::fs::metadata(&path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX)
+            > 8 * 1024 * 1024
+        {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let img = match image::load_from_memory(&bytes) {
+            Ok(i) => i.to_rgba8(),
+            Err(_) => continue,
+        };
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Tip".into());
+        use image::GenericImageView;
+        let (w, h) = img.dimensions();
+        if let Some(tip) = BrushTip::from_rgba(name, w, h, &img.into_raw()) {
+            tips.push(tip);
+        }
+    }
+    tips
+}
+
+/// Render a layer thumbnail (nearest, baked over mid gray for transparency).
+fn layer_thumbnail(layer: &crate::document::Layer, full_w: u32, full_h: u32) -> ColorImage {
+    let tw = 48u32;
+    let th = ((full_h as f32 * tw as f32 / full_w as f32).round() as u32).clamp(1, 48);
+    let mut px = Vec::with_capacity(tw as usize * th as usize * 4);
+    for y in 0..th {
+        for x in 0..tw {
+            let sx = ((x as f32 * full_w as f32 / tw as f32) as u32).min(full_w - 1);
+            let sy = ((y as f32 * full_h as f32 / th as f32) as u32).min(full_h - 1);
+            let s = layer.pixel(full_w, sx, sy);
+            let a = s[3] as f32 / 255.0;
+            let bg = 70.0;
+            px.push((s[0] as f32 * a + bg * (1.0 - a)).round() as u8);
+            px.push((s[1] as f32 * a + bg * (1.0 - a)).round() as u8);
+            px.push((s[2] as f32 * a + bg * (1.0 - a)).round() as u8);
+            px.push(255);
+        }
+    }
+    ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &px)
+}
+
 // ---------------------------------------------------------------------------
 // eframe::App (0.36 API: ui instead of update)
 // ---------------------------------------------------------------------------
@@ -1056,18 +1358,25 @@ fn save_recent(recent: &[String]) {
 impl eframe::App for CanvasForgeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let frame_t0 = Instant::now();
         self.frame_count += 1;
 
-        // Intercept window close when dirty.
+        // Intercept window close when dirty — unless the user already
+        // confirmed the exit (otherwise "Exit without saving" would be
+        // re-cancelled every frame and the app could never close).
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested && self.doc.dirty && self.confirm_pending.is_none() {
+        if close_requested
+            && !self.exit_confirmed
+            && self.doc.dirty
+            && self.confirm_pending.is_none()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_pending = Some("confirm_exit".into());
         }
 
         self.handle_shortcuts(&ctx);
         self.autosave_tick();
-        self.refresh_composite(&ctx);
+        self.refresh_display(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| {
             self.menu_bar(&ctx, ui);
@@ -1082,8 +1391,9 @@ impl eframe::App for CanvasForgeApp {
         });
 
         egui::Panel::left("tools")
-            .resizable(false)
-            .default_size(52.0)
+            .resizable(true)
+            .default_size(150.0)
+            .min_size(64.0)
             .show(ui, |ui| {
                 self.left_toolbar(ui);
             });
@@ -1120,6 +1430,10 @@ impl eframe::App for CanvasForgeApp {
         {
             ctx.request_repaint();
         }
+        self.perf_frame_ms = ema(
+            self.perf_frame_ms,
+            frame_t0.elapsed().as_secs_f32() * 1000.0,
+        );
     }
 }
 
@@ -1345,7 +1659,7 @@ impl CanvasForgeApp {
                             self.doc = d;
                             self.history.clear();
                             self.texture = None;
-                            self.composite_dirty = true;
+                            self.display_dirty = true;
                             self.status = "Recovered autosave snapshot.".into();
                         }
                         Err(e) => self.error = Some(format!("No usable recovery: {e}")),
@@ -1513,6 +1827,9 @@ impl CanvasForgeApp {
                 if ui.button("Fit to View").clicked() {
                     self.fit_requested = true;
                 }
+                ui.separator();
+                ui.checkbox(&mut self.perf, "Performance overlay")
+                    .on_hover_text("Show frame/composite/upload timings in the status bar");
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("Welcome").clicked() {
@@ -1586,37 +1903,6 @@ impl CanvasForgeApp {
             {
                 self.active_preset = None;
             }
-            ui.label("Stab");
-            if ui
-                .add(egui::Slider::new(&mut self.brush.stabilizer, 0.0..=0.9))
-                .changed()
-            {
-                self.active_preset = None;
-            }
-            for (name, v) in [("Off", 0.0), ("Med", 0.35), ("High", 0.7)] {
-                let sel = (self.brush.stabilizer - v).abs() < 0.02;
-                if ui.selectable_label(sel, name).clicked() {
-                    self.brush.stabilizer = v;
-                    self.active_preset = None;
-                    self.status = format!("Stabilizer {name} ({v:.2}).");
-                }
-            }
-            ui.separator();
-            ui.label("FG");
-            if ui
-                .color_edit_button_srgba_unmultiplied(&mut self.fg)
-                .changed()
-                && self.tool.brush_tool().is_some()
-                && !self.tool.brush_tool().unwrap().is_eraser()
-            {
-                self.brush.color = self.fg;
-            }
-            ui.label("BG");
-            ui.color_edit_button_srgba_unmultiplied(&mut self.bg);
-            if ui.small_button("Swap (X)").clicked() {
-                std::mem::swap(&mut self.fg, &mut self.bg);
-                self.brush.color = self.fg;
-            }
             ui.separator();
             ui.label(format!("Zoom {:.0}%", self.zoom * 100.0));
             if ui.small_button("-").clicked() {
@@ -1632,8 +1918,9 @@ impl CanvasForgeApp {
     }
 
     fn left_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(2.0);
+        // Tools grid (wraps to panel width).
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(2.0);
             for t in [
                 Tool::Brush,
                 Tool::Pencil,
@@ -1653,21 +1940,203 @@ impl CanvasForgeApp {
                     self.select_draft = None;
                     self.cancel_move();
                 }
-                ui.add_space(2.0);
             }
         });
         ui.separator();
-        ui.vertical_centered(|ui| {
-            ui.monospace(format!(
-                "#{:02X}{:02X}{:02X}",
-                self.fg[0], self.fg[1], self.fg[2]
-            ));
+        egui::ScrollArea::vertical()
+            .id_salt("left_scroll")
+            .show(ui, |ui| {
+                self.brush_section(ui);
+                ui.separator();
+                self.stabilizer_section(ui);
+            });
+        ui.separator();
+        // Photoshop-style FG/BG swatches, always visible at bottom-left.
+        ui.horizontal(|ui| {
+            let fg_before = self.fg;
+            let bg_before = self.bg;
+            ui.label("FG");
+            ui.color_edit_button_srgba_unmultiplied(&mut self.fg);
+            ui.label("BG");
+            ui.color_edit_button_srgba_unmultiplied(&mut self.bg);
+            if self.fg != fg_before {
+                self.brush.color = self.fg;
+                self.active_preset = None;
+            }
+            let _ = bg_before;
+            if ui
+                .small_button("X")
+                .on_hover_text("Swap FG/BG (X)")
+                .clicked()
+            {
+                std::mem::swap(&mut self.fg, &mut self.bg);
+                self.brush.color = self.fg;
+            }
         });
+        ui.monospace(format!(
+            "#{:02X}{:02X}{:02X}",
+            self.fg[0], self.fg[1], self.fg[2]
+        ));
+    }
+
+    /// Brush presets, size quick-pick, texture, tips. Lives under the tools.
+    fn brush_section(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Brushes");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Size");
+            for s in [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
+                let sel = (self.brush.size - s).abs() < 0.5;
+                if ui.selectable_label(sel, format!("{s:.0}")).clicked() {
+                    self.brush.size = s;
+                    self.active_preset = None;
+                }
+            }
+        });
+        let presets = self.presets.clone();
+        let active = self.active_preset.clone();
+        for p in &presets {
+            let sel = active.as_deref() == Some(p.name.as_str());
+            if ui
+                .selectable_label(sel, format!("{} · {:.0}px", p.name, p.config.size))
+                .clicked()
+            {
+                self.tool = match p.tool {
+                    BrushTool::Brush => Tool::Brush,
+                    BrushTool::Pencil => Tool::Pencil,
+                    BrushTool::Eraser => Tool::Eraser,
+                };
+                self.brush = p.config.clone();
+                if !matches!(p.tool, BrushTool::Eraser) {
+                    self.brush.color = self.fg;
+                }
+                self.active_preset = Some(p.name.clone());
+                self.status = format!("Preset '{}' — {:.0}px.", p.name, p.config.size);
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label("Texture");
+            if ui
+                .add(egui::Slider::new(&mut self.brush.jitter, 0.0..=1.0))
+                .on_hover_text("Per-dab grain: randomizes position, size and opacity")
+                .changed()
+            {
+                self.active_preset = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Spacing");
+            if ui
+                .add(egui::Slider::new(&mut self.brush.spacing, 0.05..=1.0))
+                .changed()
+            {
+                self.active_preset = None;
+            }
+        });
+        if ui
+            .checkbox(&mut self.brush.pressure_size, "Pressure → size")
+            .changed()
+        {
+            self.active_preset = None;
+        }
+        if ui
+            .checkbox(&mut self.brush.pressure_opacity, "Pressure → opacity")
+            .changed()
+        {
+            self.active_preset = None;
+        }
+        if !crate::pressure_available() {
+            ui.weak("Pressure: no tablet data (mouse = 1.0).");
+        }
+        ui.separator();
+        ui.heading("Tips");
+        ui.weak("PNG stamps — free tip sets from the web work.");
+        ui.horizontal(|ui| {
+            if ui.small_button("Import PNG…").clicked() {
+                self.import_brush_tip();
+            }
+            let has_tip = self.brush.tip.is_some();
+            ui.add_enabled_ui(has_tip, |ui| {
+                if ui.small_button("No tip").clicked() {
+                    self.brush.tip = None;
+                    self.tip_tex = None;
+                    self.active_preset = None;
+                    self.status = "Procedural dab restored.".into();
+                }
+            });
+        });
+        // Active tip preview.
+        if let Some(tip) = self.brush.tip.clone() {
+            let rebuild = self.tip_tex.as_ref().map(|(n, _)| n) != Some(&tip.name);
+            if rebuild {
+                let tw = 48u32;
+                let th = ((tip.h as f32 * tw as f32 / tip.w as f32).round() as u32).clamp(1, 48);
+                let mut px = Vec::with_capacity(tw as usize * th as usize * 4);
+                for y in 0..th {
+                    for x in 0..tw {
+                        let sx = ((x as f32 * tip.w as f32 / tw as f32) as u32).min(tip.w - 1);
+                        let sy = ((y as f32 * tip.h as f32 / th as f32) as u32).min(tip.h - 1);
+                        let a = tip.alpha[(sy * tip.w + sx) as usize];
+                        px.extend_from_slice(&[a, a, a, 255]);
+                    }
+                }
+                let img = ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &px);
+                let tex = ui.ctx().load_texture(
+                    format!("tip-{}", tip.name),
+                    img,
+                    TextureOptions::NEAREST,
+                );
+                self.tip_tex = Some((tip.name.clone(), tex));
+            }
+            ui.horizontal(|ui| {
+                if let Some((_, tex)) = &self.tip_tex {
+                    ui.image((tex.id(), Vec2::new(48.0, 24.0)));
+                }
+                ui.label(format!("{} ({}x{})", tip.name, tip.w, tip.h));
+            });
+        }
+        let tips = self.tips.clone();
+        let current = self.brush.tip.as_ref().map(|t| t.name.clone());
+        for t in &tips {
+            ui.horizontal(|ui| {
+                let sel = current.as_deref() == Some(t.name.as_str());
+                if ui.selectable_label(sel, &t.name).clicked() {
+                    self.brush.tip = Some(t.clone());
+                    self.tip_tex = None;
+                    self.active_preset = None;
+                    self.status = format!("Tip '{}' active.", t.name);
+                }
+                if ui.small_button("del").on_hover_text("Delete tip").clicked() {
+                    self.delete_tip(&t.name.clone());
+                }
+            });
+        }
+    }
+
+    /// Stabilizer: smoothing for shaky strokes, Off/Low/Med/High + slider.
+    fn stabilizer_section(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Stabilizer");
+        ui.horizontal(|ui| {
+            for (name, v) in [("Off", 0.0), ("Low", 0.2), ("Med", 0.45), ("High", 0.7)] {
+                let sel = (self.brush.stabilizer - v).abs() < 0.03;
+                if ui.selectable_label(sel, name).clicked() {
+                    self.brush.stabilizer = v;
+                    self.active_preset = None;
+                    self.status = format!("Stabilizer {name} ({v:.2}).");
+                }
+            }
+        });
+        if ui
+            .add(egui::Slider::new(&mut self.brush.stabilizer, 0.0..=0.9))
+            .on_hover_text("Exponential smoothing: higher = smoother but slightly delayed")
+            .changed()
+        {
+            self.active_preset = None;
+        }
     }
 
     fn right_panels(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Color")
-            .default_open(true)
+            .default_open(false)
             .show(ui, |ui| {
                 if ui
                     .color_edit_button_srgba_unmultiplied(&mut self.fg)
@@ -1708,68 +2177,6 @@ impl CanvasForgeApp {
                     ui.label("Alpha");
                     ui.add(egui::Slider::new(&mut self.fg[3], 0..=255));
                 });
-            });
-
-        egui::CollapsingHeader::new("Brush presets")
-            .default_open(true)
-            .show(ui, |ui| {
-                // Quick size pick: presets choose the behavior, buttons choose the size.
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Size");
-                    for s in [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
-                        let sel = (self.brush.size - s).abs() < 0.5;
-                        if ui.selectable_label(sel, format!("{s:.0}")).clicked() {
-                            self.brush.size = s;
-                        }
-                    }
-                });
-                ui.separator();
-                let presets = self.presets.clone();
-                let active = self.active_preset.clone();
-                for p in &presets {
-                    let sel = active.as_deref() == Some(p.name.as_str());
-                    if ui
-                        .selectable_label(sel, format!("{} · {:.0}px", p.name, p.config.size))
-                        .clicked()
-                    {
-                        self.tool = match p.tool {
-                            BrushTool::Brush => Tool::Brush,
-                            BrushTool::Pencil => Tool::Pencil,
-                            BrushTool::Eraser => Tool::Eraser,
-                        };
-                        self.brush = p.config.clone();
-                        if !matches!(p.tool, BrushTool::Eraser) {
-                            self.brush.color = self.fg;
-                        }
-                        self.active_preset = Some(p.name.clone());
-                        self.status = format!("Preset '{}' — {:.0}px.", p.name, p.config.size);
-                    }
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Spacing");
-                    if ui
-                        .add(egui::Slider::new(&mut self.brush.spacing, 0.05..=1.0))
-                        .changed()
-                    {
-                        self.active_preset = None;
-                    }
-                });
-                if ui
-                    .checkbox(&mut self.brush.pressure_size, "Pressure → size")
-                    .changed()
-                {
-                    self.active_preset = None;
-                }
-                if ui
-                    .checkbox(&mut self.brush.pressure_opacity, "Pressure → opacity")
-                    .changed()
-                {
-                    self.active_preset = None;
-                }
-                if !crate::pressure_available() {
-                    ui.weak("Pressure: no tablet data (mouse = 1.0).");
-                }
             });
 
         egui::CollapsingHeader::new("Layers")
@@ -1836,29 +2243,91 @@ impl CanvasForgeApp {
                     }
                 });
                 ui.separator();
+                // Drop thumbnails of deleted layers.
+                let live: Vec<Uuid> = self.doc.layers.iter().map(|l| l.id).collect();
+                self.thumbs.retain(|id, _| live.contains(id));
                 let order: Vec<usize> = (0..self.doc.layers.len()).rev().collect();
                 for idx in order {
                     let is_active = idx == self.doc.active;
+                    // Snapshot row data first (short borrows).
+                    let (id, gen, name, visible, opacity, blend) = {
+                        let l = &self.doc.layers[idx];
+                        (l.id, l.gen, l.name.clone(), l.visible, l.opacity, l.blend)
+                    };
+                    // Refresh cached thumbnail when the layer changed.
+                    let rebuild = self.thumbs.get(&id).map(|e| e.gen != gen).unwrap_or(true);
+                    if rebuild {
+                        let img =
+                            layer_thumbnail(&self.doc.layers[idx], self.doc.width, self.doc.height);
+                        let size = Vec2::new(img.width() as f32, img.height() as f32);
+                        let tex = ui.ctx().load_texture(
+                            format!("thumb-{id}"),
+                            img,
+                            TextureOptions::NEAREST,
+                        );
+                        self.thumbs.insert(id, ThumbEntry { gen, tex, size });
+                    }
+                    let (tex_id, tex_size) = {
+                        let e = &self.thumbs[&id];
+                        (e.tex.id(), e.size)
+                    };
+                    let mut row_clicked = false;
                     ui.horizontal(|ui| {
-                        let mut vis = self.doc.layers[idx].visible;
-                        if ui.checkbox(&mut vis, "").changed() {
-                            let id = self.doc.layers[idx].id;
-                            let _ =
-                                self.history
-                                    .transact("Toggle visibility", &mut self.doc, |d| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                        if ui
+                            .image((tex_id, tex_size))
+                            .on_hover_text("Click to make active")
+                            .clicked()
+                        {
+                            row_clicked = true;
+                        }
+                        ui.vertical(|ui| {
+                            if ui
+                                .selectable_label(is_active, name.clone())
+                                .on_hover_text("Click to make active")
+                                .clicked()
+                            {
+                                row_clicked = true;
+                            }
+                            ui.weak(format!(
+                                "{} · {}%",
+                                blend.name(),
+                                (opacity * 100.0).round() as u32
+                            ));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut vis = visible;
+                            if ui
+                                .checkbox(&mut vis, "")
+                                .on_hover_text("Toggle visibility")
+                                .changed()
+                            {
+                                let _ = self.history.transact(
+                                    "Toggle visibility",
+                                    &mut self.doc,
+                                    |d| {
                                         let i = d.find_layer(id).unwrap();
                                         d.layers[i].visible = vis;
                                         d.mark_dirty();
                                         Ok(())
-                                    });
-                            self.mark_composite_dirty();
-                        }
-                        let name = self.doc.layers[idx].name.clone();
-                        if ui.selectable_label(is_active, name).clicked() {
-                            self.doc.active = idx;
-                        }
+                                    },
+                                );
+                                self.mark_composite_dirty();
+                            }
+                        });
+                    });
+                    if row_clicked {
+                        self.doc.active = idx;
+                    }
+                    ui.horizontal(|ui| {
                         if ui.small_button("Rename").clicked() {
                             self.rename_target = Some(idx);
+                        }
+                        if is_active {
+                            ui.weak("active");
+                        }
+                        if !visible {
+                            ui.weak("hidden");
                         }
                     });
                     if Some(idx) == self.rename_target {
@@ -2313,6 +2782,24 @@ impl CanvasForgeApp {
             ui.label(self.status.clone());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("{} undo", self.history.len()));
+                if self.perf {
+                    ui.separator();
+                    ui.label(format!(
+                        "{:.1}ms frame {:.1}ms comp {:.1}ms tex {}",
+                        self.perf_frame_ms,
+                        self.perf_comp_ms,
+                        self.perf_tex_ms,
+                        if cfg!(debug_assertions) {
+                            "debug"
+                        } else {
+                            "release"
+                        },
+                    ))
+                    .on_hover_text(
+                        "Frame time + display composite/upload cost (moving averages). \
+                         Comp ~= dirty-rect composite during strokes, full canvas otherwise.",
+                    );
+                }
             });
         });
     }
@@ -2465,6 +2952,7 @@ impl CanvasForgeApp {
                                     Ok(()) => {
                                         let _ =
                                             std::fs::remove_file(crate::platform::recovery_file());
+                                        self.exit_confirmed = true;
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                         self.confirm_pending = None;
                                     }
@@ -2476,6 +2964,7 @@ impl CanvasForgeApp {
                                 }
                             }
                             if ui.button("Exit without saving").clicked() {
+                                self.exit_confirmed = true;
                                 self.confirm_pending = None;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }

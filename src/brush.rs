@@ -47,6 +47,68 @@ pub struct BrushConfig {
     pub pressure_opacity: bool,
     /// 0 (no smoothing) .. 0.95 (heavy). Exponential moving average factor.
     pub stabilizer: f32,
+    /// Per-dab randomization 0..=1 (position/size/opacity jitter).
+    pub jitter: f32,
+    /// Optional downloaded/imported alpha tip (PNG mask). None = procedural disc.
+    pub tip: Option<BrushTip>,
+}
+
+/// Alpha-mask brush tip, typically imported from a PNG (e.g. downloaded
+/// brush-tip sets). White = full deposit, black = none.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrushTip {
+    pub name: String,
+    pub w: u32,
+    pub h: u32,
+    /// Row-major alpha mask, len == w*h.
+    pub alpha: Vec<u8>,
+}
+
+impl BrushTip {
+    /// Build a tip from RGBA pixels: uses the alpha channel when the image
+    /// actually has transparency, otherwise falls back to inverted luminance
+    /// (for dark-on-light stamp images). Caps at 256px per side.
+    pub fn from_rgba(name: String, w: u32, h: u32, pixels: &[u8]) -> Option<Self> {
+        if w == 0 || h == 0 || pixels.len() != w as usize * h as usize * 4 {
+            return None;
+        }
+        let has_alpha = pixels.chunks_exact(4).any(|p| p[3] < 250);
+        // Downscale nearest to cap.
+        let scale = ((w.max(h)) as f32 / 256.0).max(1.0);
+        let (tw, th) = (
+            ((w as f32 / scale).ceil() as u32).max(1),
+            ((h as f32 / scale).ceil() as u32).max(1),
+        );
+        let mut alpha = vec![0u8; tw as usize * th as usize];
+        for y in 0..th {
+            for x in 0..tw {
+                let sx = ((x as f32 * scale) as u32).min(w - 1) as usize;
+                let sy = ((y as f32 * scale) as u32).min(h - 1) as usize;
+                let p = &pixels[(sy * w as usize + sx) * 4..][..4];
+                alpha[(y * tw + x) as usize] = if has_alpha {
+                    p[3]
+                } else {
+                    // Inverted luminance: black stamp -> full mask.
+                    let lum = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                    (255.0 - lum).round().clamp(0.0, 255.0) as u8
+                };
+            }
+        }
+        // Reject blank tips.
+        if alpha.iter().all(|&a| a < 8) {
+            return None;
+        }
+        Some(Self {
+            name,
+            w: tw,
+            h: th,
+            alpha,
+        })
+    }
+
+    pub fn valid(&self) -> bool {
+        self.w > 0 && self.h > 0 && self.alpha.len() == self.w as usize * self.h as usize
+    }
 }
 
 impl Default for BrushConfig {
@@ -60,6 +122,8 @@ impl Default for BrushConfig {
             pressure_size: true,
             pressure_opacity: true,
             stabilizer: 0.35,
+            jitter: 0.0,
+            tip: None,
         }
     }
 }
@@ -72,6 +136,12 @@ impl BrushConfig {
         c.hardness = c.hardness.clamp(0.0, 1.0);
         c.spacing = c.spacing.clamp(0.01, 1.0);
         c.stabilizer = c.stabilizer.clamp(0.0, 0.95);
+        c.jitter = c.jitter.clamp(0.0, 1.0);
+        if let Some(t) = &c.tip {
+            if !t.valid() {
+                c.tip = None;
+            }
+        }
         c
     }
 }
@@ -179,6 +249,7 @@ pub fn default_presets() -> Vec<BrushPreset> {
                 opacity: 0.16,
                 spacing: 0.3,
                 stabilizer: 0.15,
+                jitter: 0.6,
                 ..Default::default()
             },
         },
@@ -191,6 +262,7 @@ pub fn default_presets() -> Vec<BrushPreset> {
                 opacity: 0.75,
                 spacing: 0.35,
                 stabilizer: 0.2,
+                jitter: 0.5,
                 ..Default::default()
             },
         },
@@ -203,6 +275,33 @@ pub fn default_presets() -> Vec<BrushPreset> {
                 opacity: 0.8,
                 spacing: 0.45,
                 stabilizer: 0.3,
+                jitter: 0.4,
+                ..Default::default()
+            },
+        },
+        BrushPreset {
+            name: "Grain".into(),
+            tool: BrushTool::Brush,
+            config: BrushConfig {
+                size: 44.0,
+                hardness: 0.45,
+                opacity: 0.6,
+                spacing: 0.2,
+                stabilizer: 0.2,
+                jitter: 0.75,
+                ..Default::default()
+            },
+        },
+        BrushPreset {
+            name: "Rough Ink".into(),
+            tool: BrushTool::Brush,
+            config: BrushConfig {
+                size: 10.0,
+                hardness: 0.8,
+                opacity: 1.0,
+                spacing: 0.1,
+                stabilizer: 0.55,
+                jitter: 0.35,
                 ..Default::default()
             },
         },
@@ -304,8 +403,16 @@ fn mask_alpha(dist01: f32, hardness: f32, pencil: bool) -> f32 {
     }
 }
 
-/// Rasterize one dab onto straight-alpha RGBA pixels.
-pub fn apply_dab(pixels: &mut [u8], canvas_w: u32, canvas_h: u32, dab: &Dab) {
+/// Rasterize one dab onto straight-alpha RGBA pixels. When `tip` is Some,
+/// the dab stamps the tip's alpha mask (scaled to the dab bounds) instead of
+/// the procedural disc; hardness still applies as an outer falloff.
+pub fn apply_dab(
+    pixels: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    dab: &Dab,
+    tip: Option<&BrushTip>,
+) {
     if dab.size < 0.5 || dab.opacity <= 0.0 {
         return;
     }
@@ -327,7 +434,19 @@ pub fn apply_dab(pixels: &mut [u8], canvas_w: u32, canvas_h: u32, dab: &Dab) {
             if dist >= 1.0 {
                 continue;
             }
-            let m = mask_alpha(dist, dab.hardness, dab.pencil) * dab.opacity;
+            let mut m = mask_alpha(dist, dab.hardness, dab.pencil) * dab.opacity;
+            if let Some(t) = tip {
+                if t.valid() {
+                    let u = (((px as f32 + 0.5 - (dab.x - radius)) / dab.size * t.w as f32) as i32)
+                        .clamp(0, t.w as i32 - 1);
+                    let v = (((py as f32 + 0.5 - (dab.y - radius)) / dab.size * t.h as f32) as i32)
+                        .clamp(0, t.h as i32 - 1);
+                    // Tip mask replaces the procedural falloff (the tip image
+                    // carries its own edge); keep the circular dab bound.
+                    m = t.alpha[(v as usize * t.w as usize + u as usize)] as f32 / 255.0
+                        * dab.opacity;
+                }
+            }
             if m <= 0.003 {
                 continue;
             }
@@ -378,6 +497,16 @@ pub fn apply_dab(pixels: &mut [u8], canvas_w: u32, canvas_h: u32, dab: &Dab) {
     }
 }
 
+/// Deterministic 0..1 hash for jitter (no RNG dependency, stable strokes).
+fn hash01(a: u32, b: u32) -> f32 {
+    let mut h = a
+        .wrapping_mul(374761393)
+        .wrapping_add(b.wrapping_mul(668265263));
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+    h ^= h >> 16;
+    (h % 10000) as f32 / 10000.0
+}
+
 /// Build dabs along a segment, applying pressure curves.
 pub fn build_dabs(
     tool: BrushTool,
@@ -412,11 +541,28 @@ pub fn build_dabs(
             } else {
                 1.0
             };
+            // Deterministic per-dab jitter (position/size/opacity).
+            let (jx, jy, js, jo) = if cfg.jitter > 0.0 {
+                let hx = hash01(x.to_bits(), y.to_bits().wrapping_add(i as u32));
+                let hy = hash01(
+                    y.to_bits(),
+                    x.to_bits()
+                        .wrapping_add((i as u32).wrapping_mul(2).wrapping_add(1)),
+                );
+                (
+                    (hx - 0.5) * cfg.size * cfg.jitter,
+                    (hy - 0.5) * cfg.size * cfg.jitter,
+                    1.0 + (hx - 0.5) * 0.6 * cfg.jitter,
+                    1.0 - hy * 0.5 * cfg.jitter,
+                )
+            } else {
+                (0.0, 0.0, 1.0, 1.0)
+            };
             Dab {
-                x,
-                y,
-                size: (cfg.size * size_mul).clamp(0.5, 500.0),
-                opacity: (cfg.opacity * op_mul).clamp(0.0, 1.0),
+                x: x + jx,
+                y: y + jy,
+                size: (cfg.size * size_mul * js).clamp(0.5, 500.0),
+                opacity: (cfg.opacity * op_mul * jo).clamp(0.0, 1.0),
                 hardness: cfg.hardness,
                 color: cfg.color,
                 eraser: tool.is_eraser(),
@@ -587,7 +733,7 @@ pub fn rasterize_shape(
     let bcfg = BrushConfig { color, ..cfg };
     let mut stroke_seg = |ax: f32, ay: f32, bx: f32, by: f32| {
         for d in &build_dabs(BrushTool::Brush, &bcfg, ax, ay, 1.0, bx, by, 1.0) {
-            apply_dab(pixels, w, h, d);
+            apply_dab(pixels, w, h, d, bcfg.tip.as_ref());
         }
     };
     match kind {
@@ -734,7 +880,7 @@ mod tests {
             eraser: false,
             pencil: false,
         };
-        apply_dab(&mut px, 32, 32, &dab);
+        apply_dab(&mut px, 32, 32, &dab, None);
         let c = (16 * 32 + 16) * 4;
         assert!(px[c + 3] > 200);
         assert!(px[c] > 200);
@@ -753,7 +899,7 @@ mod tests {
             eraser: false,
             pencil: false,
         };
-        apply_dab(&mut px, 8, 8, &dab);
+        apply_dab(&mut px, 8, 8, &dab, None);
         assert!(px.iter().all(|&v| v == 0));
     }
 
@@ -770,7 +916,7 @@ mod tests {
             eraser: true,
             pencil: false,
         };
-        apply_dab(&mut px, 16, 16, &dab);
+        apply_dab(&mut px, 16, 16, &dab, None);
         let c = (8 * 16 + 8) * 4;
         assert!(px[c + 3] < 50);
     }
@@ -956,5 +1102,77 @@ mod tests {
             [255, 0, 0, 255],
         )
         .is_none());
+    }
+
+    #[test]
+    fn tip_from_alpha_and_luminance() {
+        // Transparent image with an opaque white dot: mask follows alpha.
+        let mut px = vec![0u8; 8 * 8 * 4];
+        px[(4 * 8 + 4) * 4..][..4].copy_from_slice(&[255, 255, 255, 255]);
+        let tip = BrushTip::from_rgba("dot".into(), 8, 8, &px).unwrap();
+        assert_eq!((tip.w, tip.h), (8, 8));
+        assert_eq!(tip.alpha[4 * 8 + 4], 255);
+        assert_eq!(tip.alpha[0], 0);
+        // Dark stamp on white: mask follows inverted luminance.
+        let mut px2 = vec![255u8; 8 * 8 * 4];
+        for p in px2.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        px2[(2 * 8 + 2) * 4..][..3].copy_from_slice(&[0, 0, 0]);
+        let tip2 = BrushTip::from_rgba("stamp".into(), 8, 8, &px2).unwrap();
+        assert_eq!(tip2.alpha[2 * 8 + 2], 255);
+        assert_eq!(tip2.alpha[0], 0);
+        // Fully blank -> rejected.
+        assert!(BrushTip::from_rgba("blank".into(), 4, 4, &vec![0u8; 4 * 4 * 4]).is_none());
+    }
+
+    #[test]
+    fn tip_stamp_paints_mask() {
+        // 4x4 tip transparent except bottom-right 2x2.
+        let mut alpha = vec![0u8; 16];
+        for y in 2..4 {
+            for x in 2..4 {
+                alpha[y * 4 + x] = 255;
+            }
+        }
+        let tip = BrushTip {
+            name: "q".into(),
+            w: 4,
+            h: 4,
+            alpha,
+        };
+        let mut px = vec![0u8; 32 * 32 * 4];
+        let dab = Dab {
+            x: 16.0,
+            y: 16.0,
+            size: 8.0,
+            opacity: 1.0,
+            hardness: 1.0,
+            color: [255, 0, 0, 255],
+            eraser: false,
+            pencil: false,
+        };
+        apply_dab(&mut px, 32, 32, &dab, Some(&tip));
+        // Bottom-right quadrant of the dab bounds painted, top-left empty.
+        assert!(px[(17 * 32 + 17) * 4 + 3] > 0);
+        assert_eq!(px[(13 * 32 + 13) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn jitter_is_deterministic_and_bounded() {
+        let mut cfg = test_cfg();
+        cfg.jitter = 1.0;
+        let a = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 50.0, 0.0, 1.0);
+        let b = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 50.0, 0.0, 1.0);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!((x.x - y.x).abs() < 1e-6 && (x.size - y.size).abs() < 1e-6);
+        }
+        // Jitter actually displaces (max strength).
+        assert!(a.iter().any(|d| (d.y - 0.0).abs() > 0.5));
+        // Zero jitter keeps the straight line.
+        cfg.jitter = 0.0;
+        let c = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 50.0, 0.0, 1.0);
+        assert!(c.iter().all(|d| d.y.abs() < 1e-6));
     }
 }

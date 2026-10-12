@@ -16,6 +16,16 @@ pub fn autosave_dir() -> PathBuf {
     }
 }
 
+/// Directory where imported brush-tip source files are kept (original bytes,
+// loaded on startup). Cap enforced by the caller.
+pub fn tips_dir() -> PathBuf {
+    if let Some(d) = app_dirs() {
+        d.data_dir().join("brush_tips")
+    } else {
+        std::env::temp_dir().join("canvasforge-tips")
+    }
+}
+
 pub fn recovery_file() -> PathBuf {
     autosave_dir().join("recovery.cfp")
 }
@@ -90,6 +100,16 @@ pub fn pick_export_jpeg() -> Option<PathBuf> {
         .set_title("Export JPEG")
         .add_filter("JPEG", &["jpg", "jpeg"])
         .save_file()
+}
+
+/// Pick a PNG to import as a brush tip (alpha stamp). Any raster the
+/// `image` crate decodes is accepted; the tip builder decides how to
+/// derive the mask.
+pub fn pick_brush_tip() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Import brush tip (PNG stamp)")
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tga"])
+        .pick_file()
 }
 
 pub fn app_version() -> &'static str {

@@ -100,7 +100,7 @@ mod vertical_slice_tests {
                 end.1,
                 1.0,
             ) {
-                apply_dab(&mut doc.layers[layer_idx].pixels, 256, 256, &d);
+                apply_dab(&mut doc.layers[layer_idx].pixels, 256, 256, &d, None);
                 let r = (d.size * 0.5).ceil() as i32 + 1;
                 let dr = IRect::new(
                     d.x as i32 - r,
@@ -145,7 +145,7 @@ mod vertical_slice_tests {
         let dabs = build_dabs(BrushTool::Eraser, &ecfg, 60.0, 60.0, 1.0, 62.0, 62.0, 1.0);
         assert!(!dabs.is_empty());
         for d in &dabs {
-            apply_dab(&mut doc.layers[layer_idx].pixels, 256, 256, d);
+            apply_dab(&mut doc.layers[layer_idx].pixels, 256, 256, d, None);
         }
 
         // 4. Undo the brush stroke (eraser was not recorded; undo restores

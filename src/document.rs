@@ -727,6 +727,51 @@ impl Document {
         }
         out
     }
+
+    /// Composite only `rect` (clamped to the canvas) with the same integer
+    /// path as [`Self::composite_fast`]. Returns the clamped rect and its
+    /// row-major straight-alpha pixels. Powers dirty-rect display refresh so
+    /// strokes never pay for a full-canvas composite.
+    pub fn composite_region(&self, rect: &IRect) -> Option<(IRect, Vec<u8>)> {
+        let c = rect.clamp(self.width, self.height)?;
+        if c.is_empty() {
+            return None;
+        }
+        let mut out = vec![0u8; c.w as usize * c.h as usize * 4];
+        let stride = self.width as usize;
+        for l in &self.layers {
+            if !l.visible {
+                continue;
+            }
+            let eff = l.opacity.clamp(0.0, 1.0);
+            if eff <= 0.0 {
+                continue;
+            }
+            if l.blend == BlendMode::Normal {
+                let sa_scale = (eff * 255.0).round() as u32;
+                for ry in 0..c.h {
+                    for rx in 0..c.w {
+                        let si = (((c.y + ry as i32) as usize) * stride
+                            + (c.x + rx as i32) as usize)
+                            * 4;
+                        let di = (ry as usize * c.w as usize + rx as usize) * 4;
+                        over_normal(&mut out[di..di + 4], &l.pixels[si..si + 4], sa_scale);
+                    }
+                }
+            } else {
+                for ry in 0..c.h {
+                    for rx in 0..c.w {
+                        let si = (((c.y + ry as i32) as usize) * stride
+                            + (c.x + rx as i32) as usize)
+                            * 4;
+                        let di = (ry as usize * c.w as usize + rx as usize) * 4;
+                        over_blend(&mut out[di..di + 4], &l.pixels[si..si + 4], l.blend, eff);
+                    }
+                }
+            }
+        }
+        Some((c, out))
+    }
 }
 
 /// Compositor below-cache. Held by the app; keyed inside `composite_cached`.
@@ -761,66 +806,77 @@ fn apply_layer_over_bytes(dst: &mut [u8], layer: &Layer) {
     if layer.blend == BlendMode::Normal {
         let sa_scale = (eff * 255.0).round() as u32;
         for (d, s) in dst.chunks_exact_mut(4).zip(layer.pixels.chunks_exact(4)) {
-            let sa = (s[3] as u32 * sa_scale + 127) / 255;
-            if sa == 0 {
-                continue;
-            }
-            let da = d[3] as u32;
-            let t = 255 - sa;
-            let out_a = sa + (da * t + 127) / 255;
-            if out_a == 0 {
-                d[0] = 0;
-                d[1] = 0;
-                d[2] = 0;
-                d[3] = 0;
-            } else {
-                let den = out_a * 255;
-                for k in 0..3 {
-                    let num = s[k] as u32 * sa * 255 + d[k] as u32 * da * t;
-                    d[k] = ((num + den / 2) / den).min(255) as u8;
-                }
-                d[3] = out_a.min(255) as u8;
-            }
+            over_normal(d, s, sa_scale);
         }
     } else {
         for (d, s) in dst.chunks_exact_mut(4).zip(layer.pixels.chunks_exact(4)) {
-            let sa = (s[3] as f32 / 255.0) * eff;
-            if sa <= 0.0 {
-                continue;
-            }
-            let (sr, sg, sb) = (
-                s[0] as f32 / 255.0,
-                s[1] as f32 / 255.0,
-                s[2] as f32 / 255.0,
-            );
-            let (dr, dg, db, da) = (
-                d[0] as f32 / 255.0,
-                d[1] as f32 / 255.0,
-                d[2] as f32 / 255.0,
-                d[3] as f32 / 255.0,
-            );
-            let (br, bg, bb) = (
-                layer.blend.blend_channel(sr, dr),
-                layer.blend.blend_channel(sg, dg),
-                layer.blend.blend_channel(sb, db),
-            );
-            let out_a = sa + da * (1.0 - sa);
-            if out_a > 1e-6 {
-                d[0] = ((br * sa + dr * da * (1.0 - sa)) / out_a)
-                    .clamp(0.0, 1.0)
-                    .mul_add(255.0, 0.0)
-                    .round() as u8;
-                d[1] = ((bg * sa + dg * da * (1.0 - sa)) / out_a)
-                    .clamp(0.0, 1.0)
-                    .mul_add(255.0, 0.0)
-                    .round() as u8;
-                d[2] = ((bb * sa + db * da * (1.0 - sa)) / out_a)
-                    .clamp(0.0, 1.0)
-                    .mul_add(255.0, 0.0)
-                    .round() as u8;
-                d[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
+            over_blend(d, s, layer.blend, eff);
         }
+    }
+}
+
+/// Integer src-over of one straight-alpha pixel. `sa_scale` folds layer
+/// opacity into source alpha (255 == opaque layer).
+fn over_normal(d: &mut [u8], s: &[u8], sa_scale: u32) {
+    let sa = (s[3] as u32 * sa_scale + 127) / 255;
+    if sa == 0 {
+        return;
+    }
+    let da = d[3] as u32;
+    let t = 255 - sa;
+    let out_a = sa + (da * t + 127) / 255;
+    if out_a == 0 {
+        d[0] = 0;
+        d[1] = 0;
+        d[2] = 0;
+        d[3] = 0;
+    } else {
+        let den = out_a * 255;
+        for k in 0..3 {
+            let num = s[k] as u32 * sa * 255 + d[k] as u32 * da * t;
+            d[k] = ((num + den / 2) / den).min(255) as u8;
+        }
+        d[3] = out_a.min(255) as u8;
+    }
+}
+
+/// Float src-over of one pixel with an exotic blend mode.
+fn over_blend(d: &mut [u8], s: &[u8], blend: BlendMode, eff: f32) {
+    let sa = (s[3] as f32 / 255.0) * eff;
+    if sa <= 0.0 {
+        return;
+    }
+    let (sr, sg, sb) = (
+        s[0] as f32 / 255.0,
+        s[1] as f32 / 255.0,
+        s[2] as f32 / 255.0,
+    );
+    let (dr, dg, db, da) = (
+        d[0] as f32 / 255.0,
+        d[1] as f32 / 255.0,
+        d[2] as f32 / 255.0,
+        d[3] as f32 / 255.0,
+    );
+    let (br, bg, bb) = (
+        blend.blend_channel(sr, dr),
+        blend.blend_channel(sg, dg),
+        blend.blend_channel(sb, db),
+    );
+    let out_a = sa + da * (1.0 - sa);
+    if out_a > 1e-6 {
+        d[0] = ((br * sa + dr * da * (1.0 - sa)) / out_a)
+            .clamp(0.0, 1.0)
+            .mul_add(255.0, 0.0)
+            .round() as u8;
+        d[1] = ((bg * sa + dg * da * (1.0 - sa)) / out_a)
+            .clamp(0.0, 1.0)
+            .mul_add(255.0, 0.0)
+            .round() as u8;
+        d[2] = ((bb * sa + db * da * (1.0 - sa)) / out_a)
+            .clamp(0.0, 1.0)
+            .mul_add(255.0, 0.0)
+            .round() as u8;
+        d[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
 }
 
@@ -975,5 +1031,31 @@ mod tests {
         d.add_layer(None);
         let c4 = d.composite_cached(&mut cache);
         assert_eq!(c4, d.composite_fast());
+    }
+
+    #[test]
+    fn region_matches_full() {
+        let d = mixed_doc();
+        let full = d.composite_fast();
+        let r = IRect::new(4, 3, 8, 6);
+        let (c, part) = d.composite_region(&r).unwrap();
+        assert_eq!(c, r);
+        for ry in 0..6 {
+            for rx in 0..8 {
+                let fi = (((3 + ry) * 16 + (4 + rx)) * 4) as usize;
+                let pi = (ry * 8 + rx) as usize * 4;
+                assert_eq!(
+                    &full[fi..fi + 4],
+                    &part[pi..pi + 4],
+                    "mismatch at {rx},{ry}"
+                );
+            }
+        }
+        // Outside-canvas rects clamp or vanish.
+        assert!(d
+            .composite_region(&IRect::new(-100, -100, 10, 10))
+            .is_none());
+        let (c2, _) = d.composite_region(&IRect::new(14, 10, 10, 10)).unwrap();
+        assert_eq!((c2.w, c2.h), (2, 2));
     }
 }
