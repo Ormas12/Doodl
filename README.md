@@ -1,0 +1,133 @@
+# CanvasForge
+
+CanvasForge is a focused raster painting studio for **Windows 10/11**, written in Rust.
+Single binary crate (`canvasforge`), immediate-mode UI via `eframe`/`egui` 0.36 with the
+`glow` (OpenGL) backend. Working space is straight-alpha sRGB `RGBA8` per layer.
+
+## Features in v0.1.0
+
+**Painting**
+
+- Tools: Brush (`B`), Pencil (`P`), Eraser (`E`), Fill (`G`, 4-connected flood fill,
+  tolerance 12), Eyedropper/Picker (`I`, samples the composite and switches back to Brush),
+  Hand (`H`).
+- Six presets: Soft Brush, Hard Brush, Pencil, Ink Pen, Airbrush, Eraser.
+- Brush controls: size (0.5–500 px, `[` / `]` steps of 4), opacity, hardness, spacing,
+  stabilizer (exponential moving-average smoothing, slider 0.0–0.9), pressure→size and
+  pressure→opacity toggles (only effective when the backend reports pressure; otherwise 1.0).
+- FG/BG colors with swap (`X`), HEX + RGB + alpha editors.
+- Circular brush cursor preview; checkerboard transparency; status bar with canvas
+  coordinates, pressure readout, layer position, and undo depth.
+
+**Layers**
+
+- Add, duplicate, delete (last layer protected), raise/lower, merge down, flatten.
+- Per-layer visibility, opacity, rename, and 9 blend modes: Normal, Multiply, Screen,
+  Overlay, Darken, Lighten, Difference, Add, Subtract.
+- Clear layer, fill layer with FG, flip horizontal/vertical (whole document).
+- Canvas limits enforced everywhere: 16384 px per side, 256 MP total.
+
+**History**
+
+- Unlimited-feeling undo/redo (`Ctrl+Z`, `Ctrl+Shift+Z` / `Ctrl+Y`): strokes stored as
+  clamped bounding-rect before/after diffs; structural ops (layers, fills, flips, …)
+  stored as full snapshots. Bounded at 50 entries / 512 MB with oldest-first eviction.
+  No-op strokes are not recorded.
+
+**View**
+
+- Zoom 5%–1600% (`Ctrl++` / `Ctrl+-` / `Ctrl+0`, `Ctrl+wheel` zooms toward cursor),
+  Fit to View, pan via middle-drag, `Space+drag`, or the Hand tool.
+
+**Files**
+
+- New document dialog (HD / QHD / 4K / Square presets, white or transparent background).
+- Open `.cfp`, `.png`, `.jpg`/`.jpeg`, `.webp` (all decoded via the `image` crate build).
+- Save / Save As native `.cfp`; Export PNG (alpha preserved) / JPEG (quality 90,
+  flattened over white unless a background is set).
+- Recent-files list (10), recovery snapshot, unsaved-changes prompt on exit.
+
+## Build / run / test (Windows 10/11)
+
+Requirements: **Rust stable 1.85+** (`rust-version = "1.85"`) and the **MSVC toolchain** —
+install [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/)
+with *Desktop development with C++* (or full VS2022), then `rustup default stable-x86_64-pc-windows-msvc`.
+
+```powershell
+cargo build            # debug build
+cargo run --release    # run optimized build
+cargo test             # unit tests (common, document, brush, history, formats)
+```
+
+Release profile: `opt-level = 3`, thin LTO, `codegen-units = 16`, stripped symbols.
+
+## Packaging (portable, no installer, no admin rights)
+
+```powershell
+cargo build --release
+$pkg = "CanvasForge-0.1.0-windows-x64-portable"
+New-Item -ItemType Directory $pkg | Out-Null
+Copy-Item target\release\canvasforge.exe "$pkg\"
+Copy-Item README.md, ARCHITECTURE.md, DEPENDENCIES.md "$pkg\"
+Copy-Item docs "$pkg\docs" -Recurse
+Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
+```
+
+Unzip anywhere and run `canvasforge.exe`. Per-user data (autosave, recovery,
+recent files) lives under `%APPDATA%\CanvasForge\` via the `directories` crate;
+nothing is written to Program Files or HKLM. A signed installer (MSI/MSIX) is
+deferred to a later iteration (see `docs/ROADMAP.md`).
+
+## Keyboard shortcuts (summary)
+
+| Keys | Action |
+|---|---|
+| `B` / `P` / `E` | Brush / Pencil / Eraser |
+| `G` / `I` / `H` | Fill / Picker / Hand |
+| `[` / `]` | Brush size down / up |
+| `X` | Swap FG / BG |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`) | Undo / redo |
+| `Ctrl+N` / `Ctrl+O` | New / open |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / save as |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / 100% |
+| Middle-drag / `Space+drag` / Hand-drag | Pan |
+| `Ctrl+wheel` | Zoom toward cursor |
+
+Full reference: `docs/SHORTCUTS.md` (matches `src/app.rs` `handle_shortcuts` + menus).
+
+## File formats
+
+- **`.cfp` (native, v1):** zip archive with `manifest.json`
+  (`{version, app, width, height, layers[]}`) plus one RGBA PNG per layer
+  (`layer_<i>.png`, bottom→top). Max 256 layers. Corrupt archives load as errors, never panics.
+- **PNG export:** composited image, alpha preserved.
+- **JPEG export:** composited image flattened over white (or `Document::background` if set);
+  alpha is baked, not stored.
+- **Import:** any raster the `image`-crate build decodes becomes a single-layer document
+  named after the file stem; files over 256 MiB are rejected before decode.
+
+All saves (native, PNG, JPEG, autosave) write to a same-directory temp file and are moved
+into place atomically (`platform::atomic_replace`).
+
+## Recovery / autosave
+
+- When the document is dirty, a recovery snapshot is written every **60 s** to the
+  platform autosave dir as `recovery.cfp`.
+- Typical location (from `directories::ProjectDirs::from("com", "CanvasForge", "CanvasForge")`):
+  `%APPDATA%\CanvasForge\CanvasForge\autosave\recovery.cfp`
+  (falls back to `%TEMP%\canvasforge-autosave\` if OS dirs are unavailable).
+- On next launch the status bar offers **File → Open Recovery Snapshot**.
+- A successful manual save deletes the recovery file. Recent files (`recent.json`, max 10)
+  live in the platform config dir.
+
+## Known limitations (v0.1.0)
+
+- **No tilt support** — reserved in `PointerSample::tilt` (`None` always); the UI offers nothing.
+- **sRGB only** — blending/compositing in display space; no linear-light pipeline, no color management.
+- **No selection / transform tools yet** (move/scale/rotate selections don't exist).
+- **No canvas rotation** (flips only) and no resize/crop of an existing document (size is set at New).
+- **Pressure only when the backend reports it** — `egui_pressure()` currently returns `None`,
+  so pressure reads 1.0 on mouse/unsupported tablets; the UI says so honestly.
+- All work happens on the **UI thread** (saves block briefly; background workers deferred).
+- JPEG export quality fixed at 90.
+- `.cfp` v1 only; unknown versions are rejected, not migrated.

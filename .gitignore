@@ -1,0 +1,6 @@
+/target/
+*.pdb
+.DS_Store
+Thumbs.db
+CanvasForge-*-windows-x64-portable/
+CanvasForge-*-windows-x64-portable.zip
