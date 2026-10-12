@@ -122,6 +122,20 @@ pub fn default_presets() -> Vec<BrushPreset> {
             },
         },
         BrushPreset {
+            name: "Pixel Pen".into(),
+            tool: BrushTool::Pencil,
+            config: BrushConfig {
+                size: 1.0,
+                hardness: 1.0,
+                opacity: 1.0,
+                spacing: 0.1,
+                pressure_size: false,
+                pressure_opacity: false,
+                stabilizer: 0.0,
+                ..Default::default()
+            },
+        },
+        BrushPreset {
             name: "Ink Pen".into(),
             tool: BrushTool::Brush,
             config: BrushConfig {
@@ -130,6 +144,18 @@ pub fn default_presets() -> Vec<BrushPreset> {
                 opacity: 1.0,
                 spacing: 0.08,
                 stabilizer: 0.5,
+                ..Default::default()
+            },
+        },
+        BrushPreset {
+            name: "Marker".into(),
+            tool: BrushTool::Brush,
+            config: BrushConfig {
+                size: 36.0,
+                hardness: 0.9,
+                opacity: 0.6,
+                spacing: 0.1,
+                stabilizer: 0.25,
                 ..Default::default()
             },
         },
@@ -145,12 +171,59 @@ pub fn default_presets() -> Vec<BrushPreset> {
             },
         },
         BrushPreset {
+            name: "Spray".into(),
+            tool: BrushTool::Brush,
+            config: BrushConfig {
+                size: 64.0,
+                hardness: 0.0,
+                opacity: 0.16,
+                spacing: 0.3,
+                stabilizer: 0.15,
+                ..Default::default()
+            },
+        },
+        BrushPreset {
+            name: "Chalk".into(),
+            tool: BrushTool::Brush,
+            config: BrushConfig {
+                size: 28.0,
+                hardness: 0.35,
+                opacity: 0.75,
+                spacing: 0.35,
+                stabilizer: 0.2,
+                ..Default::default()
+            },
+        },
+        BrushPreset {
+            name: "Dry Brush".into(),
+            tool: BrushTool::Brush,
+            config: BrushConfig {
+                size: 40.0,
+                hardness: 0.6,
+                opacity: 0.8,
+                spacing: 0.45,
+                stabilizer: 0.3,
+                ..Default::default()
+            },
+        },
+        BrushPreset {
             name: "Eraser".into(),
             tool: BrushTool::Eraser,
             config: BrushConfig {
                 size: 48.0,
                 hardness: 0.8,
                 opacity: 1.0,
+                spacing: 0.12,
+                ..Default::default()
+            },
+        },
+        BrushPreset {
+            name: "Soft Eraser".into(),
+            tool: BrushTool::Eraser,
+            config: BrushConfig {
+                size: 72.0,
+                hardness: 0.15,
+                opacity: 0.7,
                 spacing: 0.12,
                 ..Default::default()
             },
@@ -353,6 +426,226 @@ pub fn build_dabs(
         .collect()
 }
 
+/// Blend one straight-alpha sRGB pixel over a destination pixel (src-over).
+fn blend_over(dst: &mut [u8], color: [u8; 4], opacity: f32) {
+    let sa = (color[3] as f32 / 255.0) * opacity.clamp(0.0, 1.0);
+    if sa <= 0.003 {
+        return;
+    }
+    let sr = color[0] as f32 / 255.0;
+    let sg = color[1] as f32 / 255.0;
+    let sb = color[2] as f32 / 255.0;
+    let dr = dst[0] as f32 / 255.0;
+    let dg = dst[1] as f32 / 255.0;
+    let db = dst[2] as f32 / 255.0;
+    let da = dst[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a > 1e-6 {
+        dst[0] = ((sr * sa + dr * da * (1.0 - sa)) / out_a)
+            .clamp(0.0, 1.0)
+            .mul_add(255.0, 0.0)
+            .round() as u8;
+        dst[1] = ((sg * sa + dg * da * (1.0 - sa)) / out_a)
+            .clamp(0.0, 1.0)
+            .mul_add(255.0, 0.0)
+            .round() as u8;
+        dst[2] = ((sb * sa + db * da * (1.0 - sa)) / out_a)
+            .clamp(0.0, 1.0)
+            .mul_add(255.0, 0.0)
+            .round() as u8;
+        dst[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+}
+
+/// Solid axis-aligned rectangle fill, clipped to the canvas. Honors brush
+/// opacity via src-over blending.
+pub fn fill_rect_solid(
+    pixels: &mut [u8],
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+    rw: u32,
+    rh: u32,
+    color: [u8; 4],
+    opacity: f32,
+) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + rw as i32).min(w as i32);
+    let y1 = (y + rh as i32).min(h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = w as usize;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let i = (py as usize * stride + px as usize) * 4;
+            blend_over(&mut pixels[i..i + 4], color, opacity);
+        }
+    }
+}
+
+/// Solid ellipse fill (center + radii in canvas px), clipped. Honors opacity.
+pub fn fill_ellipse_solid(
+    pixels: &mut [u8],
+    w: u32,
+    h: u32,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    color: [u8; 4],
+    opacity: f32,
+) {
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let x0 = ((cx - rx).floor() as i32).max(0);
+    let y0 = ((cy - ry).floor() as i32).max(0);
+    let x1 = ((cx + rx).ceil() as i32).min(w as i32 - 1);
+    let y1 = ((cy + ry).ceil() as i32).min(h as i32 - 1);
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+    let stride = w as usize;
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let dx = (px as f32 + 0.5 - cx) / rx;
+            let dy = (py as f32 + 0.5 - cy) / ry;
+            if dx * dx + dy * dy > 1.0 {
+                continue;
+            }
+            let i = (py as usize * stride + px as usize) * 4;
+            blend_over(&mut pixels[i..i + 4], color, opacity);
+        }
+    }
+}
+
+/// Sample points along an ellipse perimeter, spaced ~2px apart, for stroking
+/// with [`build_dabs`] between consecutive points.
+pub fn ellipse_perimeter_points(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<(f32, f32)> {
+    let perimeter =
+        std::f32::consts::PI * (3.0 * (rx + ry) - ((3.0 * rx + ry) * (rx + 3.0 * ry)).sqrt());
+    let n = ((perimeter / 2.0).ceil() as usize).clamp(12, 2048);
+    (0..=n)
+        .map(|i| {
+            let t = i as f32 / n as f32 * std::f32::consts::TAU;
+            (cx + rx * t.cos(), cy + ry * t.sin())
+        })
+        .collect()
+}
+
+/// Shape tools that paint with dabs (outline) or solid fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeKind {
+    Line,
+    Rectangle,
+    Ellipse,
+}
+
+/// Rasterize a shape onto straight-alpha RGBA pixels (clipped to canvas).
+/// Returns the unclamped bounding rect of touched pixels, or None when there
+/// is nothing to paint (e.g. degenerate rect with no area for fill).
+pub fn rasterize_shape(
+    pixels: &mut [u8],
+    w: u32,
+    h: u32,
+    kind: ShapeKind,
+    start: (f32, f32),
+    end: (f32, f32),
+    square: bool,
+    fill: bool,
+    cfg: &BrushConfig,
+    color: [u8; 4],
+) -> Option<crate::common::IRect> {
+    use crate::common::IRect;
+    let cfg = cfg.sanitized();
+    let pad = (cfg.size * 0.5).ceil() as i32 + 2;
+    // Normalize drag into an integer rect (shared with selection).
+    let (mut x0, mut y0) = (start.0, start.1);
+    let (mut x1, mut y1) = (end.0, end.1);
+    if square && kind != ShapeKind::Line {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let side = dx.abs().max(dy.abs());
+        x1 = x0 + side * if dx >= 0.0 { 1.0 } else { -1.0 };
+        y1 = y0 + side * if dy >= 0.0 { 1.0 } else { -1.0 };
+    }
+    if x1 < x0 {
+        std::mem::swap(&mut x0, &mut x1);
+    }
+    if y1 < y0 {
+        std::mem::swap(&mut y0, &mut y1);
+    }
+    let norm = IRect::new(
+        x0.floor() as i32,
+        y0.floor() as i32,
+        (x1.ceil() - x0.floor()).max(0.0) as u32,
+        (y1.ceil() - y0.floor()).max(0.0) as u32,
+    );
+    let bcfg = BrushConfig { color, ..cfg };
+    let mut stroke_seg = |ax: f32, ay: f32, bx: f32, by: f32| {
+        for d in &build_dabs(BrushTool::Brush, &bcfg, ax, ay, 1.0, bx, by, 1.0) {
+            apply_dab(pixels, w, h, d);
+        }
+    };
+    match kind {
+        ShapeKind::Line => {
+            stroke_seg(start.0, start.1, end.0, end.1);
+            Some(norm.inflated(pad))
+        }
+        ShapeKind::Rectangle => {
+            if norm.w == 0 || norm.h == 0 {
+                return None;
+            }
+            if fill {
+                fill_rect_solid(
+                    pixels,
+                    w,
+                    h,
+                    norm.x,
+                    norm.y,
+                    norm.w,
+                    norm.h,
+                    color,
+                    cfg.opacity,
+                );
+                Some(norm)
+            } else {
+                let (rx0, ry0) = (norm.x as f32, norm.y as f32);
+                let (rx1, ry1) = (
+                    (norm.x + norm.w as i32) as f32,
+                    (norm.y + norm.h as i32) as f32,
+                );
+                let corners = [(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1), (rx0, ry0)];
+                for seg in corners.windows(2) {
+                    stroke_seg(seg[0].0, seg[0].1, seg[1].0, seg[1].1);
+                }
+                Some(norm.inflated(pad))
+            }
+        }
+        ShapeKind::Ellipse => {
+            if norm.w == 0 || norm.h == 0 {
+                return None;
+            }
+            let cx = norm.x as f32 + norm.w as f32 * 0.5;
+            let cy = norm.y as f32 + norm.h as f32 * 0.5;
+            let (rx, ry) = (norm.w as f32 * 0.5, norm.h as f32 * 0.5);
+            if fill {
+                fill_ellipse_solid(pixels, w, h, cx, cy, rx, ry, color, cfg.opacity);
+                Some(norm)
+            } else {
+                let pts = ellipse_perimeter_points(cx, cy, rx, ry);
+                for seg in pts.windows(2) {
+                    stroke_seg(seg[0].0, seg[0].1, seg[1].0, seg[1].1);
+                }
+                Some(norm.inflated(pad))
+            }
+        }
+    }
+}
+
 /// Simple contiguous flood fill on a layer (4-connected, tolerance on RGBA).
 pub fn flood_fill(
     pixels: &mut [u8],
@@ -507,5 +800,161 @@ mod tests {
         }
         let n = flood_fill(&mut px, 8, 8, 4, 4, [255, 0, 0, 255], 0);
         assert_eq!(n, 36);
+    }
+
+    #[test]
+    fn solid_rect_fill_clipped() {
+        let mut px = vec![0u8; 8 * 8 * 4];
+        fill_rect_solid(&mut px, 8, 8, -2, -2, 6, 6, [10, 20, 30, 255], 1.0);
+        // Covers x 0..4, y 0..4.
+        assert_eq!(&px[0..4], &[10, 20, 30, 255]);
+        let outside = (7 * 8 + 7) * 4;
+        assert_eq!(&px[outside..outside + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn solid_ellipse_fill_center() {
+        let mut px = vec![0u8; 16 * 16 * 4];
+        fill_ellipse_solid(&mut px, 16, 16, 8.0, 8.0, 5.0, 5.0, [255, 0, 0, 255], 1.0);
+        let c = (8 * 16 + 8) * 4;
+        assert_eq!(&px[c..c + 4], &[255, 0, 0, 255]);
+        let corner = (0 * 16 + 0) * 4;
+        assert_eq!(&px[corner..corner + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ellipse_perimeter_closed() {
+        let pts = ellipse_perimeter_points(0.0, 0.0, 20.0, 10.0);
+        assert!(pts.len() >= 13);
+        let (fx, fy) = pts[0];
+        let (lx, ly) = pts[pts.len() - 1];
+        assert!((fx - lx).abs() < 1e-3 && (fy - ly).abs() < 1e-3);
+    }
+
+    fn test_cfg() -> BrushConfig {
+        BrushConfig {
+            size: 8.0,
+            opacity: 1.0,
+            hardness: 0.9,
+            spacing: 0.15,
+            color: [255, 0, 0, 255],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shape_line_paints() {
+        let mut px = vec![0u8; 64 * 64 * 4];
+        let bounds = rasterize_shape(
+            &mut px,
+            64,
+            64,
+            ShapeKind::Line,
+            (4.0, 4.0),
+            (60.0, 60.0),
+            false,
+            false,
+            &test_cfg(),
+            [255, 0, 0, 255],
+        );
+        assert!(bounds.is_some());
+        let painted = px.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(painted > 50, "line painted {painted} px");
+        // Midpoint of the diagonal must be covered.
+        let m = (32 * 64 + 32) * 4;
+        assert!(px[m + 3] > 0);
+    }
+
+    #[test]
+    fn shape_rect_outline_and_fill() {
+        let mut px = vec![0u8; 64 * 64 * 4];
+        rasterize_shape(
+            &mut px,
+            64,
+            64,
+            ShapeKind::Rectangle,
+            (10.0, 10.0),
+            (30.0, 20.0),
+            false,
+            false,
+            &test_cfg(),
+            [0, 255, 0, 255],
+        );
+        // Top edge midpoint painted, interior untouched.
+        assert!(px[(10 * 64 + 20) * 4 + 3] > 0);
+        assert_eq!(px[(15 * 64 + 20) * 4 + 3], 0);
+
+        let mut px2 = vec![0u8; 64 * 64 * 4];
+        let bounds = rasterize_shape(
+            &mut px2,
+            64,
+            64,
+            ShapeKind::Rectangle,
+            (10.0, 10.0),
+            (30.0, 20.0),
+            false,
+            true,
+            &test_cfg(),
+            [0, 255, 0, 255],
+        )
+        .unwrap();
+        assert_eq!((bounds.x, bounds.y, bounds.w, bounds.h), (10, 10, 20, 10));
+        assert!(px2[(15 * 64 + 20) * 4 + 3] > 0);
+    }
+
+    #[test]
+    fn shape_square_constraint() {
+        let mut px = vec![0u8; 64 * 64 * 4];
+        let bounds = rasterize_shape(
+            &mut px,
+            64,
+            64,
+            ShapeKind::Rectangle,
+            (4.0, 4.0),
+            (40.0, 10.0),
+            true,
+            true,
+            &test_cfg(),
+            [0, 0, 255, 255],
+        )
+        .unwrap();
+        assert_eq!((bounds.w, bounds.h), (36, 36));
+    }
+
+    #[test]
+    fn shape_ellipse_fill() {
+        let mut px = vec![0u8; 64 * 64 * 4];
+        rasterize_shape(
+            &mut px,
+            64,
+            64,
+            ShapeKind::Ellipse,
+            (10.0, 10.0),
+            (30.0, 30.0),
+            false,
+            true,
+            &test_cfg(),
+            [255, 255, 0, 255],
+        );
+        assert!(px[(20 * 64 + 20) * 4 + 3] > 0);
+        assert_eq!(px[(10 * 64 + 10) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn shape_degenerate_rect_is_none() {
+        let mut px = vec![0u8; 16 * 16 * 4];
+        assert!(rasterize_shape(
+            &mut px,
+            16,
+            16,
+            ShapeKind::Rectangle,
+            (5.0, 5.0),
+            (5.0, 5.0),
+            false,
+            false,
+            &test_cfg(),
+            [255, 0, 0, 255],
+        )
+        .is_none());
     }
 }

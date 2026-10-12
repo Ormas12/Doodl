@@ -185,4 +185,71 @@ mod vertical_slice_tests {
         use image::GenericImageView;
         assert_eq!(img.dimensions(), (256, 256));
     }
+
+    #[test]
+    fn checker_covers_full_canvas() {
+        // Transparent composite must still yield an opaque, full-size display
+        // image (regression test for the clipped checkerboard).
+        let comp = vec![0u8; 64 * 48 * 4];
+        let disp = crate::app::composite_over_checker(&comp, 64, 48);
+        assert_eq!(disp.len(), 64 * 48 * 4);
+        assert!(disp.chunks_exact(4).all(|p| p[3] == 255));
+        // Both checker tones appear.
+        let tones: std::collections::HashSet<[u8; 3]> =
+            disp.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+        assert_eq!(tones.len(), 2);
+        // Opaque source pixels pass through untouched.
+        let mut comp2 = vec![0u8; 4 * 4 * 4];
+        comp2
+            .chunks_exact_mut(4)
+            .for_each(|p| p.copy_from_slice(&[200, 10, 10, 255]));
+        let disp2 = crate::app::composite_over_checker(&comp2, 4, 4);
+        assert!(disp2.chunks_exact(4).all(|p| p[0] == 200 && p[3] == 255));
+    }
+
+    #[test]
+    fn drag_normalization() {
+        use crate::app::CanvasForgeApp;
+        let r = CanvasForgeApp::normalize_drag((10.0, 10.0), (30.0, 20.0), false);
+        assert_eq!((r.x, r.y, r.w, r.h), (10, 10, 20, 10));
+        // Reversed drag normalizes.
+        let r = CanvasForgeApp::normalize_drag((30.0, 20.0), (10.0, 10.0), false);
+        assert_eq!((r.x, r.y, r.w, r.h), (10, 10, 20, 10));
+        // Square constraint.
+        let r = CanvasForgeApp::normalize_drag((0.0, 0.0), (30.0, 10.0), true);
+        assert_eq!((r.w, r.h), (30, 30));
+    }
+
+    #[test]
+    fn blit_clips_at_edges() {
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        let src = vec![255u8; 4 * 4 * 4];
+        crate::app::blit_copy(&mut dst, 4, 4, &src, 2, 2, 3, 3);
+        // Only pixel (3,3) written.
+        assert_eq!(
+            &dst[(3 * 4 + 3) * 4..(3 * 4 + 3) * 4 + 4],
+            &[255, 255, 255, 255]
+        );
+        assert_eq!(&dst[0..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn selection_cut_paste_roundtrip() {
+        // Document-level selection ops: cut a rect, paste it back elsewhere.
+        let mut doc = Document::new(32, 32).unwrap();
+        doc.fill_active_layer([0, 200, 0, 255]);
+        let rect = crate::common::IRect::new(4, 4, 8, 8);
+        let (_, data) = doc.get_rect(0, &rect).unwrap();
+        assert!(data.chunks_exact(4).all(|p| p[1] == 200));
+        // Cut.
+        doc.put_rect(0, &rect, &vec![0u8; 8 * 8 * 4]).unwrap();
+        let (_, cut) = doc.get_rect(0, &rect).unwrap();
+        assert!(cut.iter().all(|&v| v == 0));
+        // Paste at offset via blit.
+        crate::app::blit_copy(&mut doc.layers[0].pixels, 32, 32, &data, 8, 8, 16, 16);
+        let (_, pasted) = doc
+            .get_rect(0, &crate::common::IRect::new(16, 16, 8, 8))
+            .unwrap();
+        assert_eq!(pasted, data);
+    }
 }

@@ -8,7 +8,7 @@ use egui::{Color32, ColorImage, TextureHandle, TextureOptions, Vec2};
 
 use crate::brush::{build_dabs, default_presets, BrushConfig, BrushPreset, BrushTool};
 use crate::common::{ForgeError, IRect};
-use crate::document::{BlendMode, Document};
+use crate::document::{BelowCache, BlendMode, Document};
 use crate::history::UndoStack;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,9 +16,14 @@ enum Tool {
     Brush,
     Pencil,
     Eraser,
-    Eyedropper,
-    Hand,
+    Line,
+    Rectangle,
+    Ellipse,
     Fill,
+    Eyedropper,
+    RectSelect,
+    Move,
+    Hand,
 }
 
 impl Tool {
@@ -27,10 +32,51 @@ impl Tool {
             Self::Brush => "Brush (B)",
             Self::Pencil => "Pencil (P)",
             Self::Eraser => "Eraser (E)",
-            Self::Eyedropper => "Picker (I)",
-            Self::Hand => "Hand (H)",
+            Self::Line => "Line (L)",
+            Self::Rectangle => "Rectangle (U)",
+            Self::Ellipse => "Ellipse (O)",
             Self::Fill => "Fill (G)",
+            Self::Eyedropper => "Picker (I)",
+            Self::RectSelect => "Rect Select (M)",
+            Self::Move => "Move (V)",
+            Self::Hand => "Hand (H)",
         }
+    }
+
+    fn shortcut_glyph(&self) -> &'static str {
+        match self {
+            Self::Brush => "B",
+            Self::Pencil => "P",
+            Self::Eraser => "E",
+            Self::Line => "L",
+            Self::Rectangle => "U",
+            Self::Ellipse => "O",
+            Self::Fill => "G",
+            Self::Eyedropper => "I",
+            Self::RectSelect => "M",
+            Self::Move => "V",
+            Self::Hand => "H",
+        }
+    }
+
+    fn icon(&self) -> egui::ImageSource<'static> {
+        match self {
+            Self::Brush => egui::include_image!("../assets/icons/brush.svg"),
+            Self::Pencil => egui::include_image!("../assets/icons/pencil.svg"),
+            Self::Eraser => egui::include_image!("../assets/icons/eraser.svg"),
+            Self::Line => egui::include_image!("../assets/icons/line.svg"),
+            Self::Rectangle => egui::include_image!("../assets/icons/rect.svg"),
+            Self::Ellipse => egui::include_image!("../assets/icons/ellipse.svg"),
+            Self::Fill => egui::include_image!("../assets/icons/fill.svg"),
+            Self::Eyedropper => egui::include_image!("../assets/icons/picker.svg"),
+            Self::RectSelect => egui::include_image!("../assets/icons/select.svg"),
+            Self::Move => egui::include_image!("../assets/icons/move.svg"),
+            Self::Hand => egui::include_image!("../assets/icons/hand.svg"),
+        }
+    }
+
+    fn is_shape(&self) -> bool {
+        matches!(self, Self::Line | Self::Rectangle | Self::Ellipse)
     }
 
     fn brush_tool(&self) -> Option<BrushTool> {
@@ -52,6 +98,32 @@ struct ActiveStroke {
     smoothed: (f32, f32),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ShapeDraft {
+    tool: Tool,
+    start: (f32, f32),
+    end: (f32, f32),
+}
+
+#[derive(Debug, Clone)]
+struct Clipboard {
+    w: u32,
+    h: u32,
+    pixels: Vec<u8>,
+}
+
+struct MoveOp {
+    layer_idx: usize,
+    before_full: Vec<u8>,
+    /// Selection rect at drag start (None = whole layer).
+    sel_origin: Option<IRect>,
+    /// Selected pixels when moving a selection.
+    sel_pixels: Option<Vec<u8>>,
+    start_canvas: (f32, f32),
+    dx: f32,
+    dy: f32,
+}
+
 pub struct CanvasForgeApp {
     doc: Document,
     history: UndoStack,
@@ -68,8 +140,16 @@ pub struct CanvasForgeApp {
     texture: Option<TextureHandle>,
     composite: Vec<u8>,
     composite_dirty: bool,
+    below_cache: BelowCache,
 
     active_stroke: Option<ActiveStroke>,
+    shape_draft: Option<ShapeDraft>,
+    shape_fill: bool,
+    select_draft: Option<((f32, f32), (f32, f32))>,
+    selection: Option<IRect>,
+    clipboard: Option<Clipboard>,
+    move_op: Option<MoveOp>,
+    active_preset: Option<String>,
     cursor_canvas: Option<(f32, f32)>,
     last_pressure: Option<f32>,
     panning: bool,
@@ -96,6 +176,7 @@ pub struct CanvasForgeApp {
 impl CanvasForgeApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::platform::ensure_dirs();
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         let mut visuals = egui::Visuals::dark();
         visuals.selection.bg_fill = Color32::from_rgb(0, 150, 220);
         cc.egui_ctx.set_visuals(visuals);
@@ -116,7 +197,15 @@ impl CanvasForgeApp {
             texture: None,
             composite,
             composite_dirty: true,
+            below_cache: BelowCache::default(),
             active_stroke: None,
+            shape_draft: None,
+            shape_fill: false,
+            select_draft: None,
+            selection: None,
+            clipboard: None,
+            move_op: None,
+            active_preset: None,
             cursor_canvas: None,
             last_pressure: None,
             panning: false,
@@ -155,7 +244,7 @@ impl CanvasForgeApp {
     }
 
     fn screen_to_canvas(&self, img: egui::Rect, p: egui::Pos2) -> (f32, f32) {
-        ((p.x - img.min.x) / self.zoom, (p.y - img.min.y) / self.zoom)
+        to_canvas(img, self.zoom, p)
     }
 
     fn mark_composite_dirty(&mut self) {
@@ -166,10 +255,15 @@ impl CanvasForgeApp {
         if !self.composite_dirty {
             return;
         }
-        self.composite = self.doc.composite();
+        self.composite = self.doc.composite_cached(&mut self.below_cache);
+        // Bake the transparency checkerboard into the *display* image so it
+        // always covers the full canvas exactly (no tile caps, no seams).
+        // The document composite itself keeps its alpha; sampling and export
+        // are unaffected.
+        let display = composite_over_checker(&self.composite, self.doc.width, self.doc.height);
         let img = ColorImage::from_rgba_unmultiplied(
             [self.doc.width as usize, self.doc.height as usize],
-            &self.composite,
+            &display,
         );
         match &mut self.texture {
             Some(t) => t.set(img, TextureOptions::NEAREST),
@@ -251,7 +345,8 @@ impl CanvasForgeApp {
         }
         st.last_canvas = sm;
         st.last_pressure = pressure;
-        self.doc.mark_dirty();
+        let idx = st.layer_idx;
+        self.doc.touch_layer(idx);
         self.mark_composite_dirty();
     }
 
@@ -293,6 +388,373 @@ impl CanvasForgeApp {
             label,
             self.history.undo_label().unwrap_or("")
         );
+    }
+
+    /// Shared rect-diff commit: `before_full` is a full-layer snapshot taken
+    /// before the edit; `rect` should cover all touched pixels (unclamped ok).
+    fn push_rect_history(
+        &mut self,
+        layer_idx: usize,
+        rect: IRect,
+        before_full: &[u8],
+        label: String,
+    ) {
+        let clamped = match rect.clamp(self.doc.width, self.doc.height) {
+            Some(c) if !c.is_empty() => c,
+            _ => return,
+        };
+        let w = self.doc.width as usize;
+        let mut before = vec![0u8; clamped.w as usize * clamped.h as usize * 4];
+        let mut after = vec![0u8; clamped.w as usize * clamped.h as usize * 4];
+        let cur = &self.doc.layers[layer_idx].pixels;
+        if before_full.len() != cur.len() {
+            return;
+        }
+        for ry in 0..clamped.h {
+            for rx in 0..clamped.w {
+                let sx = (clamped.x + rx as i32) as usize;
+                let sy = (clamped.y + ry as i32) as usize;
+                let si = (sy * w + sx) * 4;
+                let di = (ry as usize * clamped.w as usize + rx as usize) * 4;
+                before[di..di + 4].copy_from_slice(&before_full[si..si + 4]);
+                after[di..di + 4].copy_from_slice(&cur[si..si + 4]);
+            }
+        }
+        let layer_id = self.doc.layers[layer_idx].id;
+        if self
+            .history
+            .push_pixels(label.clone(), layer_id, clamped, before, after)
+        {
+            self.status = format!(
+                "{} — undo: {}",
+                label,
+                self.history.undo_label().unwrap_or("")
+            );
+        } else {
+            self.status = format!("{label}: no visible change (outside canvas?).");
+        }
+    }
+
+    /// Normalize a shape/select drag into an integer rect. With `square`,
+    /// the rect is constrained to a square extending from the anchor.
+    pub(crate) fn normalize_drag(a: (f32, f32), b: (f32, f32), square: bool) -> IRect {
+        let (mut x0, mut y0) = (a.0, a.1);
+        let (mut x1, mut y1) = (b.0, b.1);
+        if square {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let side = dx.abs().max(dy.abs());
+            // Extend from the anchor along the drag direction.
+            x1 = x0 + side * if dx >= 0.0 { 1.0 } else { -1.0 };
+            y1 = y0 + side * if dy >= 0.0 { 1.0 } else { -1.0 };
+        }
+        if x1 < x0 {
+            std::mem::swap(&mut x0, &mut x1);
+        }
+        if y1 < y0 {
+            std::mem::swap(&mut y0, &mut y1);
+        }
+        IRect::new(
+            x0.floor() as i32,
+            y0.floor() as i32,
+            (x1.ceil() - x0.floor()).max(0.0) as u32,
+            (y1.ceil() - y0.floor()).max(0.0) as u32,
+        )
+    }
+
+    fn layer_editable(&mut self) -> Option<usize> {
+        if self.doc.layers.is_empty() {
+            return None;
+        }
+        if !self.doc.active_layer().visible {
+            self.status = "Active layer is hidden — unhide it to paint.".into();
+            return None;
+        }
+        Some(self.doc.active)
+    }
+
+    // ---------------- shapes ----------------
+
+    fn commit_shape(&mut self, draft: ShapeDraft, square: bool) {
+        let Some(layer_idx) = self.layer_editable() else {
+            return;
+        };
+        let kind = match draft.tool {
+            Tool::Line => crate::brush::ShapeKind::Line,
+            Tool::Rectangle => crate::brush::ShapeKind::Rectangle,
+            Tool::Ellipse => crate::brush::ShapeKind::Ellipse,
+            _ => return,
+        };
+        let cfg = self.brush.sanitized();
+        let color = self.fg;
+        let fill = self.shape_fill;
+        let (w, h) = (self.doc.width, self.doc.height);
+        let before_full = self.doc.layers[layer_idx].pixels.clone();
+        let bounds = crate::brush::rasterize_shape(
+            &mut self.doc.layers[layer_idx].pixels,
+            w,
+            h,
+            kind,
+            draft.start,
+            draft.end,
+            square,
+            fill,
+            &cfg,
+            color,
+        );
+        self.doc.touch_layer(layer_idx);
+        self.mark_composite_dirty();
+        match bounds {
+            Some(b) => {
+                let label = match draft.tool {
+                    Tool::Line => "Line",
+                    Tool::Rectangle => "Rectangle",
+                    _ => "Ellipse",
+                };
+                self.push_rect_history(layer_idx, b, &before_full, label.into());
+            }
+            None => {
+                self.status = "Shape has no area — drag a larger shape.".into();
+            }
+        }
+    }
+
+    // ---------------- selection & clipboard ----------------
+
+    fn delete_selection(&mut self) {
+        let Some(rect) = self.selection else {
+            return;
+        };
+        let idx = self.doc.active;
+        let before_full = self.doc.layers[idx].pixels.clone();
+        let zeros = vec![0u8; rect.w as usize * rect.h as usize * 4];
+        if self.doc.put_rect(idx, &rect, &zeros).is_err() {
+            return;
+        }
+        self.push_rect_history(idx, rect, &before_full, "Delete".into());
+    }
+
+    fn copy_selection(&mut self, cut: bool) {
+        let Some(rect) = self.selection else {
+            self.status = "Nothing selected.".into();
+            return;
+        };
+        let clamped = match rect.clamp(self.doc.width, self.doc.height) {
+            Some(c) => c,
+            None => {
+                self.status = "Selection is outside the canvas.".into();
+                return;
+            }
+        };
+        let (_, data) = match self.doc.get_rect(self.doc.active, &clamped) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = e.to_string();
+                return;
+            }
+        };
+        self.clipboard = Some(Clipboard {
+            w: clamped.w,
+            h: clamped.h,
+            pixels: data,
+        });
+        if cut {
+            self.delete_selection();
+            self.status = format!("Cut {}x{}.", clamped.w, clamped.h);
+        } else {
+            self.status = format!("Copied {}x{}.", clamped.w, clamped.h);
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        let Some(cb) = self.clipboard.clone() else {
+            self.status = "Clipboard is empty.".into();
+            return;
+        };
+        let before = self.doc.clone();
+        let id = self.doc.add_layer(Some("Pasted".into()));
+        let idx = self.doc.find_layer(id).unwrap_or(self.doc.active);
+        // Center on canvas (or on current selection center).
+        let (px, py) = match self.selection {
+            Some(r) => (
+                r.x + r.w as i32 / 2 - cb.w as i32 / 2,
+                r.y + r.h as i32 / 2 - cb.h as i32 / 2,
+            ),
+            None => (
+                self.doc.width as i32 / 2 - cb.w as i32 / 2,
+                self.doc.height as i32 / 2 - cb.h as i32 / 2,
+            ),
+        };
+        blit_copy(
+            &mut self.doc.layers[idx].pixels,
+            self.doc.width,
+            self.doc.height,
+            &cb.pixels,
+            cb.w,
+            cb.h,
+            px,
+            py,
+        );
+        self.doc.touch_layer(idx);
+        let after = self.doc.clone();
+        self.history.push_structure("Paste", &before, &after);
+        // Select the pasted region and switch to Move for placement.
+        let pasted = IRect::new(px, py, cb.w, cb.h);
+        self.selection = pasted.clamp(self.doc.width, self.doc.height);
+        self.tool = Tool::Move;
+        self.mark_composite_dirty();
+        self.status = "Pasted — drag with Move to place, Esc to drop selection.".into();
+    }
+
+    // ---------------- move ----------------
+
+    fn begin_move(&mut self, canvas: (f32, f32)) {
+        let Some(idx) = self.layer_editable() else {
+            return;
+        };
+        // Moving a selection only when the press starts inside it.
+        let sel = match self.selection {
+            Some(r) => {
+                let (cx, cy) = (canvas.0 as i32, canvas.1 as i32);
+                if r.contains(cx, cy) {
+                    let clamped = r.clamp(self.doc.width, self.doc.height);
+                    let (_, data) = self
+                        .doc
+                        .get_rect(idx, &clamped.unwrap_or(r))
+                        .unwrap_or((r, vec![]));
+                    Some((clamped.unwrap_or(r), data))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let before_full = self.doc.layers[idx].pixels.clone();
+        if let Some((origin, data)) = sel {
+            // Cut the selection now; drag shows it floating.
+            let zeros = vec![0u8; origin.w as usize * origin.h as usize * 4];
+            let _ = self.doc.put_rect(idx, &origin, &zeros);
+            self.mark_composite_dirty();
+            self.move_op = Some(MoveOp {
+                layer_idx: idx,
+                before_full,
+                sel_origin: Some(origin),
+                sel_pixels: Some(data),
+                start_canvas: canvas,
+                dx: 0.0,
+                dy: 0.0,
+            });
+        } else {
+            self.move_op = Some(MoveOp {
+                layer_idx: idx,
+                before_full,
+                sel_origin: None,
+                sel_pixels: None,
+                start_canvas: canvas,
+                dx: 0.0,
+                dy: 0.0,
+            });
+        }
+    }
+
+    fn update_move(&mut self, canvas: (f32, f32)) {
+        let (idx, dx, dy, origin, sel) = match &self.move_op {
+            Some(op) => (
+                op.layer_idx,
+                canvas.0 - op.start_canvas.0,
+                canvas.1 - op.start_canvas.1,
+                op.sel_origin,
+                op.sel_pixels.clone(),
+            ),
+            None => return,
+        };
+        if let Some(op) = &mut self.move_op {
+            op.dx = dx;
+            op.dy = dy;
+        }
+        let dx = dx.round() as i32;
+        let dy = dy.round() as i32;
+        let w = self.doc.width;
+        let h = self.doc.height;
+        // Restore then re-apply at the new offset (single memcpy + blit).
+        let before = self.move_op.as_ref().unwrap().before_full.clone();
+        let layer = &mut self.doc.layers[idx];
+        layer.pixels.copy_from_slice(&before);
+        match (origin, sel) {
+            (Some(o), Some(px)) => {
+                let zeros = vec![0u8; o.w as usize * o.h as usize * 4];
+                let _ = self.doc.put_rect(idx, &o, &zeros);
+                blit_copy(
+                    &mut self.doc.layers[idx].pixels,
+                    w,
+                    h,
+                    &px,
+                    o.w,
+                    o.h,
+                    o.x + dx,
+                    o.y + dy,
+                );
+            }
+            _ => {
+                let mut shifted = vec![0u8; before.len()];
+                let stride = w as usize;
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        let sx = x - dx;
+                        let sy = y - dy;
+                        if sx >= 0 && sy >= 0 && sx < w as i32 && sy < h as i32 {
+                            let s = (sy as usize * stride + sx as usize) * 4;
+                            let d = (y as usize * stride + x as usize) * 4;
+                            shifted[d..d + 4].copy_from_slice(&before[s..s + 4]);
+                        }
+                    }
+                }
+                self.doc.layers[idx].pixels.copy_from_slice(&shifted);
+            }
+        }
+        self.doc.touch_layer(idx);
+        self.mark_composite_dirty();
+    }
+
+    fn end_move(&mut self) {
+        let op = match self.move_op.take() {
+            Some(o) => o,
+            None => return,
+        };
+        let dx = op.dx.round() as i32;
+        let dy = op.dy.round() as i32;
+        if dx == 0 && dy == 0 {
+            // No-op: restore (already identical) without history.
+            self.doc.layers[op.layer_idx]
+                .pixels
+                .copy_from_slice(&op.before_full);
+            self.mark_composite_dirty();
+            return;
+        }
+        match op.sel_origin {
+            Some(o) => {
+                let dest = IRect::new(o.x + dx, o.y + dy, o.w, o.h);
+                let union = o.union(&dest);
+                self.push_rect_history(op.layer_idx, union, &op.before_full, "Move".into());
+                self.selection = dest.clamp(self.doc.width, self.doc.height);
+            }
+            None => {
+                let full = IRect::new(0, 0, self.doc.width, self.doc.height);
+                self.push_rect_history(op.layer_idx, full, &op.before_full, "Move layer".into());
+            }
+        }
+    }
+
+    fn cancel_move(&mut self) {
+        if let Some(op) = self.move_op.take() {
+            if op.layer_idx < self.doc.layers.len() {
+                self.doc.layers[op.layer_idx]
+                    .pixels
+                    .copy_from_slice(&op.before_full);
+                self.doc.touch_layer(op.layer_idx);
+                self.mark_composite_dirty();
+            }
+        }
     }
 
     fn do_new_document(&mut self, ctx: &egui::Context) {
@@ -437,6 +899,131 @@ impl CanvasForgeApp {
     }
 }
 
+/// Checker cell size in canvas pixels for the display composite.
+const CHECKER_CELL: u32 = 16;
+
+/// Blend a straight-alpha composite over a dark checkerboard for display.
+/// Output is opaque and exactly canvas-sized.
+pub(crate) fn composite_over_checker(comp: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![255u8; w as usize * h as usize * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y as usize * w as usize + x as usize) * 4;
+            let check = ((x / CHECKER_CELL + y / CHECKER_CELL) % 2 == 1) as u8;
+            let bg = 40 + check * 12;
+            let a = comp[i + 3] as f32 / 255.0;
+            out[i] = (comp[i] as f32 * a + bg as f32 * (1.0 - a)).round() as u8;
+            out[i + 1] = (comp[i + 1] as f32 * a + bg as f32 * (1.0 - a)).round() as u8;
+            out[i + 2] = (comp[i + 2] as f32 * a + bg as f32 * (1.0 - a)).round() as u8;
+            out[i + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Screen (physical UI points) → canvas pixels for a given image rect + zoom.
+fn to_canvas(img: egui::Rect, zoom: f32, p: egui::Pos2) -> (f32, f32) {
+    ((p.x - img.min.x) / zoom, (p.y - img.min.y) / zoom)
+}
+
+/// Direct (opaque-copy) blit of an RGBA buffer onto a layer, clipped.
+pub(crate) fn blit_copy(
+    dst: &mut [u8],
+    dw: u32,
+    dh: u32,
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    dx: i32,
+    dy: i32,
+) {
+    for sy in 0..sh as i32 {
+        let y = dy + sy;
+        if y < 0 || y >= dh as i32 {
+            continue;
+        }
+        for sx in 0..sw as i32 {
+            let x = dx + sx;
+            if x < 0 || x >= dw as i32 {
+                continue;
+            }
+            let s = (sy as usize * sw as usize + sx as usize) * 4;
+            let d = (y as usize * dw as usize + x as usize) * 4;
+            if s + 4 <= src.len() && d + 4 <= dst.len() {
+                dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+            }
+        }
+    }
+}
+
+/// Paint a marching-ants selection rect (black + white dashed, animated).
+fn paint_marching_ants(painter: &egui::Painter, r: egui::Rect, phase: f32) {
+    for (color, off) in [(Color32::BLACK, 0.0), (Color32::WHITE, 7.0)] {
+        dashed_rect(painter, r, color, 7.0, 7.0, phase + off);
+    }
+}
+
+fn dashed_rect(
+    painter: &egui::Painter,
+    r: egui::Rect,
+    color: Color32,
+    dash: f32,
+    gap: f32,
+    phase: f32,
+) {
+    let edges = [
+        (r.left_top(), r.right_top()),
+        (r.right_top(), r.right_bottom()),
+        (r.right_bottom(), r.left_bottom()),
+        (r.left_bottom(), r.left_top()),
+    ];
+    let period = dash + gap;
+    let mut offset = phase % period;
+    if offset < 0.0 {
+        offset += period;
+    }
+    for (a, b) in edges {
+        let len = a.distance(b);
+        if len <= 0.0 {
+            continue;
+        }
+        let dir = (b - a) / len;
+        let mut t = -offset;
+        while t < len {
+            let s = t.max(0.0);
+            let e = (t + dash).min(len);
+            if e > s {
+                painter.line_segment([a + dir * s, a + dir * e], egui::Stroke::new(1.5, color));
+            }
+            t += period;
+        }
+    }
+}
+
+/// 40px SVG tool button. Returns true when clicked.
+fn icon_tool_button(ui: &mut egui::Ui, tool: Tool, selected: bool) -> bool {
+    let size = Vec2::splat(40.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_text(format!("{} — click to select", tool.name()));
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, 8.0, Color32::from_rgb(0, 140, 210));
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 8.0, Color32::from_gray(52));
+    }
+    let tint = if selected || resp.hovered() {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(175)
+    };
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(22.0));
+    egui::Image::new(tool.icon())
+        .fit_to_exact_size(Vec2::splat(22.0))
+        .tint(tint)
+        .paint_at(ui, icon_rect);
+    resp.clicked()
+}
+
 fn ensure_ext(mut p: PathBuf, ext: &str) -> PathBuf {
     if p.extension().is_none() {
         p.set_extension(ext);
@@ -526,7 +1113,11 @@ impl eframe::App for CanvasForgeApp {
             });
         }
 
-        if self.active_stroke.is_some() {
+        if self.active_stroke.is_some()
+            || self.move_op.is_some()
+            || self.shape_draft.is_some()
+            || self.select_draft.is_some()
+        {
             ctx.request_repaint();
         }
     }
@@ -561,6 +1152,21 @@ impl CanvasForgeApp {
             if i.key_pressed(egui::Key::G) {
                 self.tool = Tool::Fill;
             }
+            if i.key_pressed(egui::Key::L) {
+                self.tool = Tool::Line;
+            }
+            if i.key_pressed(egui::Key::U) {
+                self.tool = Tool::Rectangle;
+            }
+            if i.key_pressed(egui::Key::O) {
+                self.tool = Tool::Ellipse;
+            }
+            if i.key_pressed(egui::Key::M) {
+                self.tool = Tool::RectSelect;
+            }
+            if i.key_pressed(egui::Key::V) {
+                self.tool = Tool::Move;
+            }
             if i.key_pressed(egui::Key::X) {
                 std::mem::swap(&mut self.fg, &mut self.bg);
                 if self.tool.brush_tool().is_some() {
@@ -568,8 +1174,8 @@ impl CanvasForgeApp {
                 }
             }
         });
-        let (ctrl, key_z, key_y, key_s, key_o, key_n, key_plus, key_minus, key_0) =
-            ctx.input(|i| {
+        let (ctrl, key_z, key_y, key_s, key_o, key_n, key_a, key_plus, key_minus, key_0) = ctx
+            .input(|i| {
                 (
                     i.modifiers.ctrl,
                     i.key_pressed(egui::Key::Z),
@@ -577,6 +1183,7 @@ impl CanvasForgeApp {
                     i.key_pressed(egui::Key::S),
                     i.key_pressed(egui::Key::O),
                     i.key_pressed(egui::Key::N),
+                    i.key_pressed(egui::Key::A),
                     i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
                     i.key_pressed(egui::Key::Minus),
                     i.key_pressed(egui::Key::Num0),
@@ -619,6 +1226,10 @@ impl CanvasForgeApp {
         if ctrl && key_n && !typing_now {
             self.show_new_doc = true;
         }
+        if ctrl && key_a && !typing_now {
+            self.selection = Some(IRect::new(0, 0, self.doc.width, self.doc.height));
+            self.status = "Selected all.".into();
+        }
         if ctrl && (key_plus || key_minus || key_0) {
             if key_0 {
                 self.zoom = 1.0;
@@ -637,9 +1248,41 @@ impl CanvasForgeApp {
         });
         if lb && !typing_now {
             self.brush.size = (self.brush.size - 4.0).clamp(0.5, 500.0);
+            self.active_preset = None;
         }
         if rb && !typing_now {
             self.brush.size = (self.brush.size + 4.0).clamp(0.5, 500.0);
+            self.active_preset = None;
+        }
+        // Selection & clipboard keys.
+        let (esc, del, key_c, key_x, key_v) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                i.key_pressed(egui::Key::C),
+                i.key_pressed(egui::Key::X),
+                i.key_pressed(egui::Key::V),
+            )
+        });
+        if esc {
+            self.cancel_move();
+            self.shape_draft = None;
+            self.select_draft = None;
+            if self.selection.take().is_some() {
+                self.status = "Selection cleared.".into();
+            }
+        }
+        if del && !typing_now && self.move_op.is_none() {
+            self.delete_selection();
+        }
+        if ctrl && key_c && !typing_now {
+            self.copy_selection(false);
+        }
+        if ctrl && key_x && !typing_now {
+            self.copy_selection(true);
+        }
+        if ctrl && key_v && !typing_now {
+            self.paste_clipboard();
         }
     }
 
@@ -775,6 +1418,30 @@ impl CanvasForgeApp {
                     self.mark_composite_dirty();
                 }
                 ui.separator();
+                if ui.button("Select All  (Ctrl+A)").clicked() {
+                    self.selection = Some(IRect::new(0, 0, self.doc.width, self.doc.height));
+                    self.status = "Selected all.".into();
+                }
+                if ui.button("Deselect  (Esc)").clicked() {
+                    self.selection = None;
+                }
+                ui.add_enabled_ui(self.selection.is_some(), |ui| {
+                    if ui.button("Copy  (Ctrl+C)").clicked() {
+                        self.copy_selection(false);
+                    }
+                    if ui.button("Cut  (Ctrl+X)").clicked() {
+                        self.copy_selection(true);
+                    }
+                    if ui.button("Delete selection  (Del)").clicked() {
+                        self.delete_selection();
+                    }
+                });
+                ui.add_enabled_ui(self.clipboard.is_some(), |ui| {
+                    if ui.button("Paste  (Ctrl+V)").clicked() {
+                        self.paste_clipboard();
+                    }
+                });
+                ui.separator();
                 if ui.button("Flip Horizontal").clicked() {
                     let before = self.doc.clone();
                     self.doc.flip_horizontal();
@@ -878,22 +1545,62 @@ impl CanvasForgeApp {
                         Tool::Brush,
                         Tool::Pencil,
                         Tool::Eraser,
+                        Tool::Line,
+                        Tool::Rectangle,
+                        Tool::Ellipse,
                         Tool::Fill,
                         Tool::Eyedropper,
+                        Tool::RectSelect,
+                        Tool::Move,
                         Tool::Hand,
                     ] {
                         ui.selectable_value(&mut self.tool, t, t.name());
                     }
                 });
+            if self.tool.is_shape() {
+                ui.checkbox(&mut self.shape_fill, "Fill")
+                    .on_hover_text("Paint a solid shape instead of an outline");
+                ui.weak("Shift: square / circle").on_hover_text(
+                    "Hold Shift while dragging a rectangle or ellipse to constrain proportions",
+                );
+            }
             ui.separator();
             ui.label("Size");
-            ui.add(egui::Slider::new(&mut self.brush.size, 0.5..=200.0).logarithmic(true));
+            if ui
+                .add(egui::Slider::new(&mut self.brush.size, 0.5..=200.0).logarithmic(true))
+                .changed()
+            {
+                self.active_preset = None;
+            }
             ui.label("Opacity");
-            ui.add(egui::Slider::new(&mut self.brush.opacity, 0.0..=1.0));
+            if ui
+                .add(egui::Slider::new(&mut self.brush.opacity, 0.0..=1.0))
+                .changed()
+            {
+                self.active_preset = None;
+            }
             ui.label("Hard");
-            ui.add(egui::Slider::new(&mut self.brush.hardness, 0.0..=1.0));
+            if ui
+                .add(egui::Slider::new(&mut self.brush.hardness, 0.0..=1.0))
+                .changed()
+            {
+                self.active_preset = None;
+            }
             ui.label("Stab");
-            ui.add(egui::Slider::new(&mut self.brush.stabilizer, 0.0..=0.9));
+            if ui
+                .add(egui::Slider::new(&mut self.brush.stabilizer, 0.0..=0.9))
+                .changed()
+            {
+                self.active_preset = None;
+            }
+            for (name, v) in [("Off", 0.0), ("Med", 0.35), ("High", 0.7)] {
+                let sel = (self.brush.stabilizer - v).abs() < 0.02;
+                if ui.selectable_label(sel, name).clicked() {
+                    self.brush.stabilizer = v;
+                    self.active_preset = None;
+                    self.status = format!("Stabilizer {name} ({v:.2}).");
+                }
+            }
             ui.separator();
             ui.label("FG");
             if ui
@@ -926,18 +1633,27 @@ impl CanvasForgeApp {
 
     fn left_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
-            for (t, glyph) in [
-                (Tool::Brush, "B"),
-                (Tool::Pencil, "P"),
-                (Tool::Eraser, "E"),
-                (Tool::Fill, "G"),
-                (Tool::Eyedropper, "I"),
-                (Tool::Hand, "H"),
+            ui.add_space(2.0);
+            for t in [
+                Tool::Brush,
+                Tool::Pencil,
+                Tool::Eraser,
+                Tool::Line,
+                Tool::Rectangle,
+                Tool::Ellipse,
+                Tool::Fill,
+                Tool::Eyedropper,
+                Tool::RectSelect,
+                Tool::Move,
+                Tool::Hand,
             ] {
-                let sel = self.tool == t;
-                if ui.selectable_label(sel, glyph).clicked() {
+                if icon_tool_button(ui, t, self.tool == t) {
                     self.tool = t;
+                    self.shape_draft = None;
+                    self.select_draft = None;
+                    self.cancel_move();
                 }
+                ui.add_space(2.0);
             }
         });
         ui.separator();
@@ -997,10 +1713,23 @@ impl CanvasForgeApp {
         egui::CollapsingHeader::new("Brush presets")
             .default_open(true)
             .show(ui, |ui| {
+                // Quick size pick: presets choose the behavior, buttons choose the size.
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Size");
+                    for s in [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
+                        let sel = (self.brush.size - s).abs() < 0.5;
+                        if ui.selectable_label(sel, format!("{s:.0}")).clicked() {
+                            self.brush.size = s;
+                        }
+                    }
+                });
+                ui.separator();
                 let presets = self.presets.clone();
+                let active = self.active_preset.clone();
                 for p in &presets {
+                    let sel = active.as_deref() == Some(p.name.as_str());
                     if ui
-                        .selectable_label(false, format!("{} · {:.0}px", p.name, p.config.size))
+                        .selectable_label(sel, format!("{} · {:.0}px", p.name, p.config.size))
                         .clicked()
                     {
                         self.tool = match p.tool {
@@ -1012,15 +1741,32 @@ impl CanvasForgeApp {
                         if !matches!(p.tool, BrushTool::Eraser) {
                             self.brush.color = self.fg;
                         }
+                        self.active_preset = Some(p.name.clone());
+                        self.status = format!("Preset '{}' — {:.0}px.", p.name, p.config.size);
                     }
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Spacing");
-                    ui.add(egui::Slider::new(&mut self.brush.spacing, 0.05..=1.0));
+                    if ui
+                        .add(egui::Slider::new(&mut self.brush.spacing, 0.05..=1.0))
+                        .changed()
+                    {
+                        self.active_preset = None;
+                    }
                 });
-                ui.checkbox(&mut self.brush.pressure_size, "Pressure → size");
-                ui.checkbox(&mut self.brush.pressure_opacity, "Pressure → opacity");
+                if ui
+                    .checkbox(&mut self.brush.pressure_size, "Pressure → size")
+                    .changed()
+                {
+                    self.active_preset = None;
+                }
+                if ui
+                    .checkbox(&mut self.brush.pressure_opacity, "Pressure → opacity")
+                    .changed()
+                {
+                    self.active_preset = None;
+                }
                 if !crate::pressure_available() {
                     ui.weak("Pressure: no tablet data (mouse = 1.0).");
                 }
@@ -1212,38 +1958,8 @@ impl CanvasForgeApp {
         ui.painter()
             .rect_filled(available, 0.0, Color32::from_gray(24));
 
-        let checker = 12.0 * self.zoom.clamp(0.3, 2.0);
-        let painter = ui.painter().clone();
-        let clip = img_rect.intersect(available);
-        if !clip.is_negative() && clip.width() > 0.0 && clip.height() > 0.0 {
-            painter.rect_filled(clip, 0.0, Color32::from_gray(40));
-            let x0 = (clip.min.x / checker).floor() as i32;
-            let y0 = (clip.min.y / checker).floor() as i32;
-            let x1 = (clip.max.x / checker).ceil() as i32;
-            let y1 = (clip.max.y / checker).ceil() as i32;
-            let mut drawn = 0;
-            for cy in y0..=y1 {
-                for cx in x0..=x1 {
-                    if drawn > 4000 {
-                        break;
-                    }
-                    if (cx + cy) % 2 == 0 {
-                        continue;
-                    }
-                    let r = egui::Rect::from_min_size(
-                        egui::pos2(cx as f32 * checker, cy as f32 * checker),
-                        Vec2::splat(checker),
-                    );
-                    if clip.intersects(r) {
-                        let ir = clip.intersect(r);
-                        if !ir.is_negative() && ir.width() > 0.0 && ir.height() > 0.0 {
-                            painter.rect_filled(ir, 0.0, Color32::from_gray(52));
-                            drawn += 1;
-                        }
-                    }
-                }
-            }
-        }
+        // Transparency checkerboard is baked into the display texture
+        // (composite_over_checker): always full-canvas, zero extra shapes.
 
         if let Some(tex) = &self.texture {
             ui.painter().image(
@@ -1276,8 +1992,9 @@ impl CanvasForgeApp {
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
         let over_image = pointer_pos.map(|p| img_rect.contains(p)).unwrap_or(false);
 
-        let (scroll, ctrl) = ctx.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
-        if ctrl && scroll.y != 0.0 && response.hovered() {
+        // Scroll wheel zooms toward the cursor (no modifier needed).
+        let scroll = ctx.input(|i| i.smooth_scroll_delta);
+        if scroll.y != 0.0 && response.hovered() {
             let old = self.zoom;
             self.zoom = (self.zoom * (1.0 + scroll.y * 0.0015).clamp(0.8, 1.25)).clamp(0.05, 16.0);
             if let Some(p) = pointer_pos {
@@ -1307,18 +2024,20 @@ impl CanvasForgeApp {
 
         let pressed_edge = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         let released_edge = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let zoom = self.zoom;
 
         if !self.panning && !space_down && self.tool.brush_tool().is_some() {
             if pressed_edge && over_image {
                 if let Some(cc) = self.cursor_canvas {
                     self.begin_stroke(cc, pressure);
                 }
-            } else if ctx.input(|i| i.pointer.primary_down()) && self.active_stroke.is_some() {
+            } else if primary_down && self.active_stroke.is_some() {
                 if let Some(cc) = self.cursor_canvas {
                     self.extend_stroke(cc, pressure);
                 } else if let Some(p) = pointer_pos {
-                    let cc = self.screen_to_canvas(img_rect, p);
-                    self.extend_stroke(cc, pressure);
+                    self.extend_stroke(to_canvas(img_rect, zoom, p), pressure);
                 }
             }
             if released_edge && self.active_stroke.is_some() {
@@ -1328,6 +2047,78 @@ impl CanvasForgeApp {
                     _ => "Brush stroke",
                 };
                 self.end_stroke(label);
+            }
+        } else if !self.panning && !space_down && self.tool.is_shape() {
+            if pressed_edge && over_image {
+                if self.layer_editable().is_some() {
+                    if let Some(cc) = self.cursor_canvas {
+                        self.shape_draft = Some(ShapeDraft {
+                            tool: self.tool,
+                            start: cc,
+                            end: cc,
+                        });
+                    }
+                }
+            } else if primary_down {
+                if let Some(d) = &mut self.shape_draft {
+                    if let Some(p) = pointer_pos {
+                        d.end = to_canvas(img_rect, zoom, p);
+                    }
+                }
+            }
+            if released_edge {
+                if let Some(d) = self.shape_draft.take() {
+                    self.commit_shape(d, shift);
+                }
+            }
+        } else if !self.panning && !space_down && self.tool == Tool::RectSelect {
+            if pressed_edge {
+                if let Some(p) = pointer_pos {
+                    let cc = to_canvas(img_rect, zoom, p);
+                    self.select_draft = Some((cc, cc));
+                }
+            } else if primary_down {
+                if let Some(d) = &mut self.select_draft {
+                    if let Some(p) = pointer_pos {
+                        d.1 = to_canvas(img_rect, zoom, p);
+                    }
+                }
+            }
+            if released_edge {
+                if let Some((a, b)) = self.select_draft.take() {
+                    let r = Self::normalize_drag(a, b, false);
+                    if r.w < 2 || r.h < 2 {
+                        self.selection = None;
+                        self.status = "Selection cleared.".into();
+                    } else {
+                        match r.clamp(self.doc.width, self.doc.height) {
+                            Some(c) => {
+                                self.selection = Some(c);
+                                self.status = format!(
+                                    "Selected {}x{} — Del clears, Ctrl+C copies.",
+                                    c.w, c.h
+                                );
+                            }
+                            None => {
+                                self.selection = None;
+                                self.status = "Selection is outside the canvas.".into();
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !self.panning && !space_down && self.tool == Tool::Move {
+            if pressed_edge && over_image {
+                if let Some(cc) = self.cursor_canvas {
+                    self.begin_move(cc);
+                }
+            } else if primary_down && self.move_op.is_some() {
+                if let Some(p) = pointer_pos {
+                    self.update_move(to_canvas(img_rect, zoom, p));
+                }
+            }
+            if released_edge && self.move_op.is_some() {
+                self.end_move();
             }
         } else if self.tool == Tool::Eyedropper && released_edge && over_image {
             if let Some((x, y)) = self.cursor_canvas {
@@ -1355,7 +2146,7 @@ impl CanvasForgeApp {
                     12,
                 );
                 if n > 0 {
-                    self.doc.mark_dirty();
+                    self.doc.touch_layer(idx);
                     let after = self.doc.clone();
                     self.history
                         .push_structure(format!("Fill ({n}px)"), &before, &after);
@@ -1367,6 +2158,81 @@ impl CanvasForgeApp {
             }
         }
 
+        // Shape draft preview.
+        if let Some(d) = &self.shape_draft {
+            let to_screen =
+                |c: (f32, f32)| img_rect.min + Vec2::new(c.0 * self.zoom, c.1 * self.zoom);
+            let fg = Color32::from_rgba_unmultiplied(self.fg[0], self.fg[1], self.fg[2], 255);
+            let ghost = Color32::from_rgba_unmultiplied(self.fg[0], self.fg[1], self.fg[2], 70);
+            let w = (self.brush.size * self.zoom).clamp(1.0, 200.0);
+            match d.tool {
+                Tool::Line => {
+                    ui.painter().line_segment(
+                        [to_screen(d.start), to_screen(d.end)],
+                        egui::Stroke::new(w, fg),
+                    );
+                }
+                Tool::Rectangle => {
+                    let r = Self::normalize_drag(d.start, d.end, shift);
+                    let sr = egui::Rect::from_min_size(
+                        to_screen((r.x as f32, r.y as f32)),
+                        Vec2::new(r.w as f32 * self.zoom, r.h as f32 * self.zoom),
+                    );
+                    if self.shape_fill {
+                        ui.painter().rect_filled(sr, 0.0, ghost);
+                    }
+                    ui.painter().rect_stroke(
+                        sr,
+                        0.0,
+                        egui::Stroke::new(w.max(1.5), fg),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                Tool::Ellipse => {
+                    let r = Self::normalize_drag(d.start, d.end, shift);
+                    let sr = egui::Rect::from_min_size(
+                        to_screen((r.x as f32, r.y as f32)),
+                        Vec2::new(r.w as f32 * self.zoom, r.h as f32 * self.zoom),
+                    );
+                    if self.shape_fill {
+                        ui.painter().add(egui::Shape::ellipse_filled(
+                            sr.center(),
+                            sr.size() * 0.5,
+                            ghost,
+                        ));
+                    }
+                    ui.painter().add(egui::Shape::ellipse_stroke(
+                        sr.center(),
+                        sr.size() * 0.5,
+                        egui::Stroke::new(w.max(1.5), fg),
+                    ));
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
+        }
+
+        // Selection: live draft + marching ants.
+        let ants_phase = ctx.input(|i| (i.time * 18.0 % 14.0) as f32);
+        let to_screen_rect = |r: IRect| {
+            egui::Rect::from_min_size(
+                img_rect.min + Vec2::new(r.x as f32 * self.zoom, r.y as f32 * self.zoom),
+                Vec2::new(r.w as f32 * self.zoom, r.h as f32 * self.zoom),
+            )
+        };
+        if let Some((a, b)) = &self.select_draft {
+            let r = Self::normalize_drag(*a, *b, false);
+            if r.w > 0 && r.h > 0 {
+                paint_marching_ants(ui.painter(), to_screen_rect(r), ants_phase);
+            }
+            ctx.request_repaint();
+        } else if let Some(sel) = &self.selection {
+            // Hide ants while a move drag is previewing (the pixels move).
+            if self.move_op.is_none() {
+                paint_marching_ants(ui.painter(), to_screen_rect(*sel), ants_phase);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
         if let Some(p) = pointer_pos {
             if over_image && self.tool.brush_tool().is_some() && !self.panning {
                 let d = self.brush.size * self.zoom;
@@ -1435,6 +2301,15 @@ impl CanvasForgeApp {
                 self.doc.layers.len()
             ));
             ui.separator();
+            match self.selection {
+                Some(r) => {
+                    ui.label(format!("sel {}x{} @ {},{}", r.w, r.h, r.x, r.y));
+                }
+                None => {
+                    ui.label("sel —");
+                }
+            }
+            ui.separator();
             ui.label(self.status.clone());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("{} undo", self.history.len()));
@@ -1451,8 +2326,9 @@ impl CanvasForgeApp {
                 .show(ctx, |ui| {
                     ui.label("A focused raster painting studio for Windows.");
                     ui.separator();
-                    ui.label("• Left-drag to paint · Middle-drag to pan · Ctrl+wheel to zoom");
-                    ui.label("• B brush · E eraser · I picker · H hand · [ ] brush size");
+                    ui.label("• Left-drag to paint · Middle-drag to pan · Wheel to zoom");
+                    ui.label("• B brush · E eraser · L/U/O shapes · M select · V move");
+                    ui.label("• I picker · H hand · [ ] brush size · Del clears selection");
                     ui.label("• Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+S save");
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -1537,7 +2413,11 @@ impl CanvasForgeApp {
                     egui::Grid::new("shortcuts").show(ui, |ui| {
                         for (k, a) in [
                             ("B / P / E", "Brush / Pencil / Eraser"),
+                            ("L / U / O", "Line / Rectangle / Ellipse (Shift: constrain)"),
                             ("G / I / H", "Fill / Picker / Hand"),
+                            ("M / V", "Rect select / Move selection or layer"),
+                            ("Del / Esc", "Delete selection / clear selection"),
+                            ("Ctrl+C / X / V", "Copy / cut / paste selection"),
                             ("[  ]", "Brush size down / up"),
                             ("X", "Swap foreground / background"),
                             ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
@@ -1545,7 +2425,7 @@ impl CanvasForgeApp {
                             ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
                             ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom in / out / 100%"),
                             ("Middle-drag / Space+drag", "Pan canvas"),
-                            ("Ctrl+wheel", "Zoom toward cursor"),
+                            ("Mouse wheel", "Zoom toward cursor"),
                             ("Esc", "Close dialog"),
                         ] {
                             ui.monospace(k);

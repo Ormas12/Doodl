@@ -8,16 +8,25 @@ Single binary crate (`canvasforge`), immediate-mode UI via `eframe`/`egui` 0.36 
 
 **Painting**
 
-- Tools: Brush (`B`), Pencil (`P`), Eraser (`E`), Fill (`G`, 4-connected flood fill,
+- Tools (SVG icon bar + shortcuts): Brush (`B`), Pencil (`P`), Eraser (`E`),
+  Line (`L`), Rectangle (`U`), Ellipse (`O`), Fill (`G`, 4-connected flood fill,
   tolerance 12), Eyedropper/Picker (`I`, samples the composite and switches back to Brush),
-  Hand (`H`).
-- Six presets: Soft Brush, Hard Brush, Pencil, Ink Pen, Airbrush, Eraser.
+  Rect Select (`M`), Move (`V`), Hand (`H`).
+- Shapes paint with the current brush size/color; optional solid fill; `Shift`
+  constrains rectangles to squares and ellipses to circles. Live preview + undoable commit.
+- Selection: marching-ants rect, Select All (`Ctrl+A`), Delete, copy/cut/paste
+  (`Ctrl+C/X/V`, paste lands on a new layer with Move active), move selection or
+  whole layer with `V`. All edits are single undo steps.
+- Twelve presets: Soft/Hard Brush, Pencil, Pixel Pen, Ink Pen, Marker, Airbrush,
+  Spray, Chalk, Dry Brush, Eraser, Soft Eraser — each sets size + behavior, with
+  active-preset highlight and quick size buttons (2–128 px).
 - Brush controls: size (0.5–500 px, `[` / `]` steps of 4), opacity, hardness, spacing,
   stabilizer (exponential moving-average smoothing, slider 0.0–0.9), pressure→size and
   pressure→opacity toggles (only effective when the backend reports pressure; otherwise 1.0).
 - FG/BG colors with swap (`X`), HEX + RGB + alpha editors.
-- Circular brush cursor preview; checkerboard transparency; status bar with canvas
-  coordinates, pressure readout, layer position, and undo depth.
+- Circular brush cursor preview; full-canvas checkerboard transparency baked into the
+  display composite; status bar with canvas coordinates, pressure readout, layer
+  position, selection readout, and undo depth.
 
 **Layers**
 
@@ -83,6 +92,9 @@ deferred to a later iteration (see `docs/ROADMAP.md`).
 | Keys | Action |
 |---|---|
 | `B` / `P` / `E` | Brush / Pencil / Eraser |
+| `L` / `U` / `O` | Line / Rectangle / Ellipse (Shift constrains) |
+| `M` / `V` | Rect select / Move |
+| `Del` / `Ctrl+C/X/V` | Delete / copy / cut / paste selection |
 | `G` / `I` / `H` | Fill / Picker / Hand |
 | `[` / `]` | Brush size down / up |
 | `X` | Swap FG / BG |
@@ -91,7 +103,7 @@ deferred to a later iteration (see `docs/ROADMAP.md`).
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / save as |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / 100% |
 | Middle-drag / `Space+drag` / Hand-drag | Pan |
-| `Ctrl+wheel` | Zoom toward cursor |
+| Wheel | Zoom toward cursor |
 
 Full reference: `docs/SHORTCUTS.md` (matches `src/app.rs` `handle_shortcuts` + menus).
 

@@ -11,9 +11,25 @@ text field (`egui_wants_keyboard_input` guard), except where noted.
 | `B` | Brush | — |
 | `P` | Pencil | — |
 | `E` | Eraser | — |
+| `L` | Line | Drag to preview, release to commit; uses brush size/color |
+| `U` | Rectangle | Drag to preview; `Fill` checkbox for solid; `Shift` = square |
+| `O` | Ellipse | Drag to preview; `Fill` checkbox for solid; `Shift` = circle |
 | `G` | Fill | Click canvas to flood-fill active layer with FG (tolerance 12) |
 | `I` | Eyedropper / Picker | Click canvas to pick composite color; auto-switches back to Brush |
+| `M` | Rect select | Drag to define; marching ants; `Del` clears, `Ctrl+C/X/V` copy/cut/paste |
+| `V` | Move | Drag inside selection to move it, otherwise moves the whole active layer |
 | `H` | Hand | Drag to pan (same as middle-drag) |
+
+## Selection / clipboard
+
+| Keys | Action |
+|---|---|
+| `Ctrl+A` | Select all (also Edit menu) |
+| `Esc` | Cancel move/shape/select drag, then clear selection |
+| `Delete` / `Backspace` | Delete selected pixels (undoable, selection kept) |
+| `Ctrl+C` | Copy selection to internal clipboard |
+| `Ctrl+X` | Cut selection (copy + delete, one undo step) |
+| `Ctrl+V` | Paste clipboard as a new layer, selected, with Move active |
 
 ## Color / brush
 
@@ -47,7 +63,7 @@ text field (`egui_wants_keyboard_input` guard), except where noted.
 | `Ctrl++` (`+` or `=`) | Zoom in (×1.2, max 1600%) |
 | `Ctrl+-` | Zoom out (÷1.2, min 5%) |
 | `Ctrl+0` | Actual size (100%, pan reset) |
-| `Ctrl+wheel` | Zoom toward cursor |
+| `Ctrl+wheel` | Zoom toward cursor (plain wheel works too) |
 | Fit (button / View menu) | Fit whole canvas in view |
 
 ## Canvas / pan
@@ -55,6 +71,9 @@ text field (`egui_wants_keyboard_input` guard), except where noted.
 | Input | Action |
 |---|---|
 | Left-drag | Paint (brush/pencil/eraser), if active layer is visible |
+| Left-drag with Line/Rect/Ellipse | Shape preview; release commits (Shift constrains) |
+| Left-drag with Rect select | Define selection (tiny drag clears) |
+| Left-drag with Move | Move selection (press inside it) or whole active layer |
 | Middle-drag | Pan |
 | `Space` + left-drag | Pan (pan wins over painting while `Space` is held) |
 | Hand-tool drag | Pan |
@@ -64,10 +83,9 @@ text field (`egui_wants_keyboard_input` guard), except where noted.
 
 | Keys | Action |
 |---|---|
-| `Esc` | Close dialog (listed in the in-app shortcuts window; handled by egui window behavior — there is no explicit `Esc` handler in `handle_shortcuts`) |
+| `Esc` | Cancel move/shape/select drag, clear selection (explicit handler in `handle_shortcuts`; window dialogs still close via their own buttons) |
 
 ## Gaps / mismatches vs the in-app shortcuts window
 
-- The in-app window omits `Ctrl+Y` (works, handled in code).
-- The in-app window lists `Esc` to close dialogs, but no explicit handler exists in code.
-- Menus label redo as `Ctrl+Shift+Z`; `Ctrl+Y` is the equally valid alternative.
+- The in-app window now lists shape/select/move/clipboard rows; `Ctrl+Y` is shown in the Edit menu label alongside `Ctrl+Shift+Z`.
+- Redo works via both `Ctrl+Y` and `Ctrl+Shift+Z`.

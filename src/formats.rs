@@ -179,6 +179,7 @@ pub fn load_native(path: &Path) -> ForgeResult<Document> {
             opacity: ml.opacity.clamp(0.0, 1.0),
             blend,
             pixels: rgba.into_raw(),
+            gen: 0,
         });
     }
     let mut doc = Document {
@@ -188,6 +189,7 @@ pub fn load_native(path: &Path) -> ForgeResult<Document> {
         active: 0,
         background: None,
         dirty: false,
+        struct_rev: 0,
     };
     // Clamp active to top layer.
     doc.active = doc.layers.len() - 1;

@@ -4,11 +4,12 @@ Ordered by user value vs. effort. Effort scale: **S** (< 1 day), **M** (days), *
 No benchmark numbers are claimed; measure before/after with the target canvas sizes in
 `ARCHITECTURE.md` (HD → 4K, multi-layer).
 
-## 1. Selections + transforms (L)
+## 1. Selections + transforms (L → M remaining)
 
-Rect/ellipse/lasso select with marching-ants overlay, then move/scale/rotate the selection.
-- Depends on: new `selection.rs` mask type, `history` `Pixels`-diff reuse for the moved region.
-- Effort: **L** — new interaction state machine in `app.rs`, new undo paths, compositing mask.
+Rect select, move, copy/cut/paste, delete, and Select All shipped (marching ants,
+rect-diff undo). Still open: ellipse/lasso masks, and scale/rotate of selections.
+- Depends on: new `selection.rs` mask type for non-rectangular masks.
+- Effort: **M**.
 
 ## 2. Canvas resize / crop UI (S–M)
 
@@ -82,7 +83,8 @@ Stable scripting surface (e.g. brush/effect plugins) once document/history APIs 
 
 ## Also queued (small)
 
-- Remove unused `chrono` dependency; `cargo deny`/`cargo license` CI gate.
+- `cargo deny`/`cargo license` CI gate.
 - JPEG quality option in the export path (currently fixed at 90).
-- Manual WebP import round-trip test to settle the dialog-vs-decoder question.
-- Explicit `Esc`-to-close handling or removal of the row from the shortcuts window.
+- (Done) Removed unused `chrono` dependency; enabled `webp` decode in the `image`
+  feature build so the Open dialog list is honest.
+- (Done) Explicit `Esc` handling (cancels drags, clears selection).

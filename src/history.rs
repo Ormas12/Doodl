@@ -30,6 +30,7 @@ struct DocSnapshot {
     active: usize,
     width: u32,
     height: u32,
+    struct_rev: u64,
 }
 
 impl DocSnapshot {
@@ -39,6 +40,7 @@ impl DocSnapshot {
             active: doc.active,
             width: doc.width,
             height: doc.height,
+            struct_rev: doc.struct_rev,
         }
     }
 
@@ -47,6 +49,7 @@ impl DocSnapshot {
         doc.active = self.active;
         doc.width = self.width;
         doc.height = self.height;
+        doc.struct_rev = self.struct_rev;
         doc.mark_dirty();
     }
 
@@ -175,6 +178,7 @@ impl UndoStack {
     }
 
     /// Record a stroke/pixel edit. `rect` must already be canvas-clamped.
+    /// Returns true when an entry was recorded (false for empty/no-op edits).
     pub fn push_pixels(
         &mut self,
         label: impl Into<String>,
@@ -182,12 +186,12 @@ impl UndoStack {
         rect: IRect,
         before: Vec<u8>,
         after: Vec<u8>,
-    ) {
+    ) -> bool {
         if rect.is_empty() || before.is_empty() {
-            return;
+            return false;
         }
         if before == after {
-            return; // no-op strokes don't pollute history
+            return false; // no-op strokes don't pollute history
         }
         self.push_cmd(Cmd::Pixels {
             label: label.into(),
@@ -198,6 +202,7 @@ impl UndoStack {
                 after,
             },
         });
+        true
     }
 
     /// Record a structural change. Caller applies the mutation between

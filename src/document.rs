@@ -110,6 +110,9 @@ pub struct Layer {
     pub blend: BlendMode,
     /// Straight-alpha sRGB, row-major, len == w*h*4. Dimensions live on Document.
     pub pixels: Vec<u8>,
+    /// Bumps on every pixel mutation; feeds the compositor below-cache key.
+    #[serde(default)]
+    pub gen: u64,
 }
 
 impl Layer {
@@ -127,6 +130,7 @@ impl Layer {
             opacity: 1.0,
             blend: BlendMode::Normal,
             pixels,
+            gen: 0,
         })
     }
 
@@ -205,6 +209,9 @@ pub struct Document {
     /// opaque formats. None = checkerboard in UI, white on JPEG export.
     pub background: Option<[u8; 3]>,
     pub dirty: bool,
+    /// Bumps on structural changes (add/remove/reorder/merge/flatten).
+    /// Feeds the compositor below-cache key with per-layer `gen` counters.
+    pub struct_rev: u64,
 }
 
 impl Document {
@@ -218,6 +225,7 @@ impl Document {
             active: 0,
             background: None,
             dirty: false,
+            struct_rev: 0,
         })
     }
 
@@ -282,6 +290,29 @@ impl Document {
         self.dirty = true;
     }
 
+    /// Record a pixel mutation of one layer (bumps its generation so the
+    /// compositor cache invalidates) and mark dirty.
+    pub fn touch_layer(&mut self, idx: usize) {
+        if let Some(l) = self.layers.get_mut(idx) {
+            l.gen = l.gen.wrapping_add(1);
+        }
+        self.mark_dirty();
+    }
+
+    /// Record pixel mutations of all layers.
+    pub fn touch_all(&mut self) {
+        for l in &mut self.layers {
+            l.gen = l.gen.wrapping_add(1);
+        }
+        self.mark_dirty();
+    }
+
+    /// Record a structural change (layer add/remove/reorder/merge/flatten).
+    pub fn bump_structure(&mut self) {
+        self.struct_rev = self.struct_rev.wrapping_add(1);
+        self.mark_dirty();
+    }
+
     pub fn mark_saved(&mut self) {
         self.dirty = false;
     }
@@ -297,7 +328,7 @@ impl Document {
         let at = (self.active + 1).min(self.layers.len());
         self.layers.insert(at, layer);
         self.active = at;
-        self.mark_dirty();
+        self.bump_structure();
         id
     }
 
@@ -318,7 +349,7 @@ impl Document {
         } else if index == self.active {
             self.active = self.active.min(self.layers.len() - 1);
         }
-        self.mark_dirty();
+        self.bump_structure();
         Ok(removed)
     }
 
@@ -332,7 +363,7 @@ impl Document {
         let id = copy.id;
         self.layers.insert(index + 1, copy);
         self.active = index + 1;
-        self.mark_dirty();
+        self.bump_structure();
         Ok(id)
     }
 
@@ -347,7 +378,7 @@ impl Document {
         let layer = self.layers.remove(from);
         self.layers.insert(to, layer);
         self.active = self.find_layer(active_id).unwrap_or(0);
-        self.mark_dirty();
+        self.bump_structure();
         Ok(())
     }
 
@@ -366,7 +397,7 @@ impl Document {
             // remove it to match user expectation.
             self.layers.remove(index);
             self.active = (index - 1).min(self.layers.len() - 1);
-            self.mark_dirty();
+            self.bump_structure();
             return Ok(());
         }
         let w = self.width as usize;
@@ -409,7 +440,7 @@ impl Document {
         }
         self.layers.remove(index);
         self.active = (index - 1).min(self.layers.len() - 1);
-        self.mark_dirty();
+        self.bump_structure();
         Ok(())
     }
 
@@ -423,22 +454,25 @@ impl Document {
         base.visible = true;
         self.layers = vec![base];
         self.active = 0;
-        self.mark_dirty();
+        self.bump_structure();
     }
 
     pub fn clear_active_layer(&mut self) {
-        let layer = self.active_layer_mut();
-        layer.pixels.fill(0);
-        self.mark_dirty();
+        let idx = self.active;
+        self.layers[idx].pixels.fill(0);
+        self.touch_layer(idx);
     }
 
     pub fn fill_active_layer(&mut self, color: [u8; 4]) {
-        let layer = self.active_layer_mut();
-        let n = layer.pixels.len() / 4;
-        for i in 0..n {
-            layer.pixels[i * 4..i * 4 + 4].copy_from_slice(&color);
+        let idx = self.active;
+        {
+            let layer = &mut self.layers[idx];
+            let n = layer.pixels.len() / 4;
+            for i in 0..n {
+                layer.pixels[i * 4..i * 4 + 4].copy_from_slice(&color);
+            }
         }
-        self.mark_dirty();
+        self.touch_layer(idx);
     }
 
     pub fn flip_horizontal(&mut self) {
@@ -455,7 +489,7 @@ impl Document {
                 }
             }
         }
-        self.mark_dirty();
+        self.touch_all();
     }
 
     pub fn flip_vertical(&mut self) {
@@ -471,7 +505,7 @@ impl Document {
                 }
             }
         }
-        self.mark_dirty();
+        self.touch_all();
     }
 
     /// Full-document composite, bottom -> top, straight-alpha sRGB.
@@ -619,8 +653,174 @@ impl Document {
                 layer.pixels[d..d + 4].copy_from_slice(&data[s..s + 4]);
             }
         }
-        self.mark_dirty();
+        self.touch_layer(layer_idx);
         Ok(())
+    }
+
+    /// Cache key input: signature of one layer (gen included only where the
+    /// compositor caches pixel content — see `composite_cached`).
+    fn layer_sig(l: &Layer, with_gen: bool) -> (Uuid, u64, bool, u32, BlendMode) {
+        (
+            l.id,
+            if with_gen { l.gen } else { 0 },
+            l.visible,
+            l.opacity.to_bits(),
+            l.blend,
+        )
+    }
+
+    /// Full-document composite with a below-active-layer cache.
+    ///
+    /// Correctness: layers below `active` are re-flattened only when their
+    /// content or blend state changes (tracked by per-layer `gen` counters
+    /// plus `struct_rev`); the active layer and everything above it are
+    /// always composited fresh, so stroke previews can never go stale.
+    pub fn composite_cached(&self, cache: &mut BelowCache) -> Vec<u8> {
+        let end = self.layers.len();
+        let active = self.active.min(end.saturating_sub(1).max(0)).min(end);
+        let below: Vec<_> = self.layers[..active.min(end)]
+            .iter()
+            .map(|l| Self::layer_sig(l, true))
+            .collect();
+        let active_sig = self
+            .layers
+            .get(active)
+            .map(|l| Self::layer_sig(l, false))
+            .unwrap_or((Uuid::nil(), 0, false, 0, BlendMode::Normal));
+        let above: Vec<_> = self.layers[active.saturating_add(1).min(end)..]
+            .iter()
+            .map(|l| Self::layer_sig(l, false))
+            .collect();
+        let key = CacheKey {
+            w: self.width,
+            h: self.height,
+            active,
+            struct_rev: self.struct_rev,
+            below,
+            active_sig,
+            above,
+        };
+        if cache.key.as_ref() != Some(&key) {
+            let mut flat = vec![0u8; self.width as usize * self.height as usize * 4];
+            for l in &self.layers[..active.min(end)] {
+                apply_layer_over_bytes(&mut flat, l);
+            }
+            cache.below = flat;
+            cache.key = Some(key);
+        }
+        let mut out = cache.below.clone();
+        if let Some(l) = self.layers.get(active) {
+            apply_layer_over_bytes(&mut out, l);
+        }
+        for l in &self.layers[active.saturating_add(1).min(end)..] {
+            apply_layer_over_bytes(&mut out, l);
+        }
+        out
+    }
+
+    /// Integer fast-path composite (Normal layers) with float fallback for
+    /// exotic blend modes. Matches [`Self::composite`] within ±2 LSB.
+    pub fn composite_fast(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
+        for l in &self.layers {
+            apply_layer_over_bytes(&mut out, l);
+        }
+        out
+    }
+}
+
+/// Compositor below-cache. Held by the app; keyed inside `composite_cached`.
+#[derive(Debug, Default)]
+pub struct BelowCache {
+    key: Option<CacheKey>,
+    below: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CacheKey {
+    w: u32,
+    h: u32,
+    active: usize,
+    struct_rev: u64,
+    below: Vec<(Uuid, u64, bool, u32, BlendMode)>,
+    active_sig: (Uuid, u64, bool, u32, BlendMode),
+    above: Vec<(Uuid, u64, bool, u32, BlendMode)>,
+}
+
+/// Blend one layer over a straight-alpha RGBA accumulator using integer
+/// src-over for Normal layers (fast in both opt and debug builds) and a
+/// per-pixel float path for exotic blend modes.
+fn apply_layer_over_bytes(dst: &mut [u8], layer: &Layer) {
+    if !layer.visible {
+        return;
+    }
+    let eff = layer.opacity.clamp(0.0, 1.0);
+    if eff <= 0.0 {
+        return;
+    }
+    if layer.blend == BlendMode::Normal {
+        let sa_scale = (eff * 255.0).round() as u32;
+        for (d, s) in dst.chunks_exact_mut(4).zip(layer.pixels.chunks_exact(4)) {
+            let sa = (s[3] as u32 * sa_scale + 127) / 255;
+            if sa == 0 {
+                continue;
+            }
+            let da = d[3] as u32;
+            let t = 255 - sa;
+            let out_a = sa + (da * t + 127) / 255;
+            if out_a == 0 {
+                d[0] = 0;
+                d[1] = 0;
+                d[2] = 0;
+                d[3] = 0;
+            } else {
+                let den = out_a * 255;
+                for k in 0..3 {
+                    let num = s[k] as u32 * sa * 255 + d[k] as u32 * da * t;
+                    d[k] = ((num + den / 2) / den).min(255) as u8;
+                }
+                d[3] = out_a.min(255) as u8;
+            }
+        }
+    } else {
+        for (d, s) in dst.chunks_exact_mut(4).zip(layer.pixels.chunks_exact(4)) {
+            let sa = (s[3] as f32 / 255.0) * eff;
+            if sa <= 0.0 {
+                continue;
+            }
+            let (sr, sg, sb) = (
+                s[0] as f32 / 255.0,
+                s[1] as f32 / 255.0,
+                s[2] as f32 / 255.0,
+            );
+            let (dr, dg, db, da) = (
+                d[0] as f32 / 255.0,
+                d[1] as f32 / 255.0,
+                d[2] as f32 / 255.0,
+                d[3] as f32 / 255.0,
+            );
+            let (br, bg, bb) = (
+                layer.blend.blend_channel(sr, dr),
+                layer.blend.blend_channel(sg, dg),
+                layer.blend.blend_channel(sb, db),
+            );
+            let out_a = sa + da * (1.0 - sa);
+            if out_a > 1e-6 {
+                d[0] = ((br * sa + dr * da * (1.0 - sa)) / out_a)
+                    .clamp(0.0, 1.0)
+                    .mul_add(255.0, 0.0)
+                    .round() as u8;
+                d[1] = ((bg * sa + dg * da * (1.0 - sa)) / out_a)
+                    .clamp(0.0, 1.0)
+                    .mul_add(255.0, 0.0)
+                    .round() as u8;
+                d[2] = ((bb * sa + db * da * (1.0 - sa)) / out_a)
+                    .clamp(0.0, 1.0)
+                    .mul_add(255.0, 0.0)
+                    .round() as u8;
+                d[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
     }
 }
 
@@ -721,5 +921,59 @@ mod tests {
         let comp = d.composite();
         // semi blue over opaque red: b channel > 100, r channel > 100
         assert!(comp[2] > 100 && comp[0] > 100);
+    }
+
+    fn mixed_doc() -> Document {
+        let mut d = Document::new(16, 12).unwrap();
+        d.fill_active_layer([255, 0, 0, 255]);
+        d.add_layer(Some("Top".into()));
+        let idx = d.active;
+        let mut px = vec![0u8; 16 * 12 * 4];
+        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+            let v = (i % 3 == 0) as u8 * 255;
+            p.copy_from_slice(&[0, v, 255 - v, (100 + (i % 156)) as u8]);
+        }
+        let r = IRect::new(0, 0, 16, 12);
+        d.put_rect(idx, &r, &px).unwrap();
+        d.layers[idx].blend = BlendMode::Multiply;
+        d.touch_layer(idx);
+        d
+    }
+
+    #[test]
+    fn fast_matches_float() {
+        let d = mixed_doc();
+        let a = d.composite();
+        let b = d.composite_fast();
+        assert_eq!(a.len(), b.len());
+        let max_diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (*x as i16 - *y as i16).abs())
+            .max()
+            .unwrap();
+        assert!(max_diff <= 2, "max diff {max_diff}");
+    }
+
+    #[test]
+    fn cached_matches_and_invalidates() {
+        let mut d = mixed_doc();
+        // Paint on the top (active) layer: below-cache must stay valid.
+        let mut cache = BelowCache::default();
+        let c1 = d.composite_cached(&mut cache);
+        assert_eq!(c1, d.composite_fast());
+        let c2 = d.composite_cached(&mut cache);
+        assert_eq!(c1, c2);
+        // Mutate a BELOW layer via the tracked path: cache must refresh.
+        d.active = 1;
+        let r = IRect::new(0, 0, 4, 4);
+        d.put_rect(0, &r, &vec![0u8; 4 * 4 * 4]).unwrap();
+        let c3 = d.composite_cached(&mut cache);
+        assert_eq!(c3, d.composite_fast());
+        assert_ne!(c1, c3);
+        // Structural change also invalidates.
+        d.add_layer(None);
+        let c4 = d.composite_cached(&mut cache);
+        assert_eq!(c4, d.composite_fast());
     }
 }
