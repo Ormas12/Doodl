@@ -508,6 +508,34 @@ impl Document {
         self.touch_all();
     }
 
+    /// Crop the document to `rect` (clamped). All layers are rebuilt at the
+    /// new size; active index is preserved when possible.
+    pub fn crop(&mut self, rect: &IRect) -> ForgeResult<()> {
+        let c = rect
+            .clamp(self.width, self.height)
+            .ok_or_else(|| ForgeError::History("Crop rect is outside the canvas".into()))?;
+        if c.is_empty() {
+            return Err(ForgeError::History("Crop rect is empty".into()));
+        }
+        let old_w = self.width as usize;
+        for layer in &mut self.layers {
+            let mut np = vec![0u8; c.w as usize * c.h as usize * 4];
+            for ry in 0..c.h {
+                for rx in 0..c.w {
+                    let s = (((c.y + ry as i32) as usize) * old_w + (c.x + rx as i32) as usize) * 4;
+                    let d = (ry as usize * c.w as usize + rx as usize) * 4;
+                    np[d..d + 4].copy_from_slice(&layer.pixels[s..s + 4]);
+                }
+            }
+            layer.pixels = np;
+        }
+        self.width = c.w;
+        self.height = c.h;
+        self.active = self.active.min(self.layers.len().saturating_sub(1));
+        self.bump_structure();
+        Ok(())
+    }
+
     /// Full-document composite, bottom -> top, straight-alpha sRGB.
     pub fn composite(&self) -> Vec<u8> {
         let w = self.width as usize;
@@ -1057,5 +1085,18 @@ mod tests {
             .is_none());
         let (c2, _) = d.composite_region(&IRect::new(14, 10, 10, 10)).unwrap();
         assert_eq!((c2.w, c2.h), (2, 2));
+    }
+
+    #[test]
+    fn crop_rebuilds_layers() {
+        let mut d = Document::new(16, 16).unwrap();
+        d.fill_active_layer([9, 9, 9, 255]);
+        d.crop(&IRect::new(4, 4, 8, 8)).unwrap();
+        assert_eq!((d.width, d.height), (8, 8));
+        assert!(d.check_invariants().is_ok());
+        let comp = d.composite();
+        assert_eq!(&comp[0..4], &[9, 9, 9, 255]);
+        assert!(d.crop(&IRect::new(100, 100, 4, 4)).is_err());
+        assert!(d.crop(&IRect::new(0, 0, 0, 5)).is_err());
     }
 }

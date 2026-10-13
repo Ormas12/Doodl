@@ -112,6 +112,25 @@ pub fn pick_brush_tip() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// Pick a shareable brush bundle (`.cfbrush`) or Krita preset (`.kpp`).
+/// Proprietary formats (.abr/.brushset/.sut/.tos) are intentionally NOT
+/// listed — see formats::unsupported_brush_error for why + workarounds.
+pub fn pick_brush_bundle() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Import brush (.cfbrush bundle or Krita .kpp)")
+        .add_filter("Supported brushes", &["cfbrush", "kpp"])
+        .add_filter("CanvasForge bundle", &["cfbrush"])
+        .add_filter("Krita preset", &["kpp"])
+        .pick_file()
+}
+
+pub fn pick_save_brush_bundle() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export brush as .cfbrush bundle")
+        .add_filter("CanvasForge bundle", &["cfbrush"])
+        .save_file()
+}
+
 pub fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }

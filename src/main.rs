@@ -6,14 +6,15 @@ mod formats;
 mod history;
 mod input;
 mod platform;
+mod platform_win;
+mod selection;
 
 use app::CanvasForgeApp;
 
-/// Honest tablet-pressure reporting: true only when a backend supplies data.
-/// Currently always false — the UI reflects this and the brush engine falls
-/// back to pressure 1.0.
+/// Honest tablet-pressure reporting: true only while the Windows Pointer
+/// hook sees live pen data (otherwise mouse pressure reads 1.0).
 pub fn pressure_available() -> bool {
-    false
+    crate::platform_win::pen_seen_recently()
 }
 
 fn main() -> eframe::Result<()> {

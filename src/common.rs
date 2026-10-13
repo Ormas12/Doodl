@@ -166,7 +166,6 @@ impl IRect {
 pub fn rgba_to_hex(c: [u8; 4]) -> String {
     format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
-
 pub fn hex_to_rgb(hex: &str) -> Option<[u8; 3]> {
     let h = hex.trim().trim_start_matches('#');
     if h.len() == 6 {
@@ -182,6 +181,48 @@ pub fn hex_to_rgb(hex: &str) -> Option<[u8; 3]> {
     } else {
         None
     }
+}
+
+/// RGB (0..=255 sRGB) -> HSV (h 0..360, s/v 0..=1).
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (rf, gf, bf) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if max == rf {
+        60.0 * (((gf - bf) / d) % 6.0)
+    } else if max == gf {
+        60.0 * ((bf - rf) / d + 2.0)
+    } else {
+        60.0 * ((rf - gf) / d + 4.0)
+    };
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    let s = if max <= 1e-6 { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+/// HSV (h 0..360, s/v 0..=1) -> RGB (0..=255 sRGB).
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let (s, v) = (s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 #[cfg(test)]
@@ -211,5 +252,31 @@ mod tests {
         assert_eq!(hex_to_rgb("#ff0080"), Some([255, 0, 128]));
         assert_eq!(hex_to_rgb("#f08"), Some([255, 0, 136]));
         assert_eq!(hex_to_rgb("bogus"), None);
+    }
+
+    #[test]
+    fn hsv_roundtrip() {
+        for (r, g, b) in [
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (255, 255, 255),
+            (0, 0, 0),
+            (12, 34, 56),
+            (200, 150, 100),
+        ] {
+            let (h, s, v) = rgb_to_hsv(r, g, b);
+            let [r2, g2, b2] = hsv_to_rgb(h, s, v);
+            assert!(
+                (r as i16 - r2 as i16).abs() <= 1
+                    && (g as i16 - g2 as i16).abs() <= 1
+                    && (b as i16 - b2 as i16).abs() <= 1,
+                "roundtrip of {r},{g},{b} gave {r2},{g2},{b2}"
+            );
+        }
+        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
+        assert_eq!(hsv_to_rgb(120.0, 1.0, 1.0), [0, 255, 0]);
+        let (h, s, v) = rgb_to_hsv(128, 128, 128);
+        assert!(s < 0.01 && (v - 0.502).abs() < 0.01 && h == 0.0);
     }
 }

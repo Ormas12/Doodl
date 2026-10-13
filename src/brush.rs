@@ -49,6 +49,9 @@ pub struct BrushConfig {
     pub stabilizer: f32,
     /// Per-dab randomization 0..=1 (position/size/opacity jitter).
     pub jitter: f32,
+    /// Watercolor-style edge deposit 0..=1: shifts pigment toward the dab
+    /// rim (granulating ring). 0 = normal soft disc.
+    pub edge_boost: f32,
     /// Optional downloaded/imported alpha tip (PNG mask). None = procedural disc.
     pub tip: Option<BrushTip>,
 }
@@ -123,6 +126,7 @@ impl Default for BrushConfig {
             pressure_opacity: true,
             stabilizer: 0.35,
             jitter: 0.0,
+            edge_boost: 0.0,
             tip: None,
         }
     }
@@ -137,6 +141,7 @@ impl BrushConfig {
         c.spacing = c.spacing.clamp(0.01, 1.0);
         c.stabilizer = c.stabilizer.clamp(0.0, 0.95);
         c.jitter = c.jitter.clamp(0.0, 1.0);
+        c.edge_boost = c.edge_boost.clamp(0.0, 1.0);
         if let Some(t) = &c.tip {
             if !t.valid() {
                 c.tip = None;
@@ -306,6 +311,20 @@ pub fn default_presets() -> Vec<BrushPreset> {
             },
         },
         BrushPreset {
+            name: "Watercolor".into(),
+            tool: BrushTool::Brush,
+            config: BrushConfig {
+                size: 64.0,
+                hardness: 0.0,
+                opacity: 0.28,
+                spacing: 0.12,
+                stabilizer: 0.3,
+                jitter: 0.45,
+                edge_boost: 0.75,
+                ..Default::default()
+            },
+        },
+        BrushPreset {
             name: "Eraser".into(),
             tool: BrushTool::Eraser,
             config: BrushConfig {
@@ -343,6 +362,17 @@ pub struct Dab {
     pub color: [u8; 4],
     pub eraser: bool,
     pub pencil: bool,
+    /// Watercolor-style rim deposit (copied from config at build time).
+    pub edge_boost: f32,
+}
+
+/// Granulating ring profile peaking near dist 0.72 (watercolor edge).
+fn ring_alpha(dist01: f32) -> f32 {
+    if dist01 >= 1.0 {
+        return 0.0;
+    }
+    let t = (dist01 - 0.72) / 0.24;
+    (-t * t).exp()
 }
 
 /// Interpolate between two points so the gap is <= spacing_px.
@@ -372,6 +402,30 @@ pub fn smooth_point(prev: (f32, f32), raw: (f32, f32), factor: f32) -> (f32, f32
         prev.0 * f + raw.0 * (1.0 - f),
         prev.1 * f + raw.1 * (1.0 - f),
     )
+}
+
+/// Windowed-trail stabilizer: ramp-weighted average of the last N raw
+/// samples, N growing with `factor` (factor 0 = latest point, i.e. off).
+/// Uniform and size-independent: unlike single-pole EMA it suppresses jitter
+/// without directional lag bias, so it works the same at 4px and 400px.
+pub fn stabilize_trail(trail: &[(f32, f32)], factor: f32) -> (f32, f32) {
+    if trail.is_empty() {
+        return (0.0, 0.0);
+    }
+    let f = factor.clamp(0.0, 0.95);
+    if f <= 0.0 {
+        return trail[trail.len() - 1];
+    }
+    let n = (1 + (f * 14.0).round() as usize).min(trail.len());
+    let w = &trail[trail.len() - n..];
+    let (mut sx, mut sy, mut sw) = (0.0f32, 0.0f32, 0.0f32);
+    for (i, &(x, y)) in w.iter().enumerate() {
+        let wt = (i + 1) as f32;
+        sx += x * wt;
+        sy += y * wt;
+        sw += wt;
+    }
+    (sx / sw, sy / sw)
 }
 
 fn mask_alpha(dist01: f32, hardness: f32, pencil: bool) -> f32 {
@@ -434,7 +488,9 @@ pub fn apply_dab(
             if dist >= 1.0 {
                 continue;
             }
-            let mut m = mask_alpha(dist, dab.hardness, dab.pencil) * dab.opacity;
+            let mut m = (mask_alpha(dist, dab.hardness, dab.pencil) * (1.0 - dab.edge_boost)
+                + ring_alpha(dist) * dab.edge_boost)
+                * dab.opacity;
             if let Some(t) = tip {
                 if t.valid() {
                     let u = (((px as f32 + 0.5 - (dab.x - radius)) / dab.size * t.w as f32) as i32)
@@ -567,6 +623,7 @@ pub fn build_dabs(
                 color: cfg.color,
                 eraser: tool.is_eraser(),
                 pencil: matches!(tool, BrushTool::Pencil),
+                edge_boost: cfg.edge_boost,
             }
         })
         .collect()
@@ -879,6 +936,7 @@ mod tests {
             color: [255, 0, 0, 255],
             eraser: false,
             pencil: false,
+            edge_boost: 0.0,
         };
         apply_dab(&mut px, 32, 32, &dab, None);
         let c = (16 * 32 + 16) * 4;
@@ -898,6 +956,7 @@ mod tests {
             color: [255, 255, 255, 255],
             eraser: false,
             pencil: false,
+            edge_boost: 0.0,
         };
         apply_dab(&mut px, 8, 8, &dab, None);
         assert!(px.iter().all(|&v| v == 0));
@@ -915,6 +974,7 @@ mod tests {
             color: [0, 0, 0, 255],
             eraser: true,
             pencil: false,
+            edge_boost: 0.0,
         };
         apply_dab(&mut px, 16, 16, &dab, None);
         let c = (8 * 16 + 8) * 4;
@@ -1127,6 +1187,32 @@ mod tests {
     }
 
     #[test]
+    fn watercolor_rim_deposit() {
+        let mut cfg = test_cfg();
+        cfg.size = 21.0;
+        cfg.hardness = 0.0;
+        cfg.edge_boost = 0.85;
+        let mut px = vec![0u8; 32 * 32 * 4];
+        let dab = Dab {
+            x: 16.0,
+            y: 16.0,
+            size: 21.0,
+            opacity: 1.0,
+            hardness: 0.0,
+            color: [0, 0, 255, 255],
+            eraser: false,
+            pencil: false,
+            edge_boost: 0.85,
+        };
+        apply_dab(&mut px, 32, 32, &dab, None);
+        let center = px[(16 * 32 + 16) * 4 + 3] as f32;
+        // ~0.72 radius ≈ 7.5px from center: sample (23,16).
+        let rim = px[(16 * 32 + 23) * 4 + 3] as f32;
+        assert!(rim > center, "rim {rim} should exceed center {center}");
+        let _ = cfg;
+    }
+
+    #[test]
     fn tip_stamp_paints_mask() {
         // 4x4 tip transparent except bottom-right 2x2.
         let mut alpha = vec![0u8; 16];
@@ -1151,6 +1237,7 @@ mod tests {
             color: [255, 0, 0, 255],
             eraser: false,
             pencil: false,
+            edge_boost: 0.0,
         };
         apply_dab(&mut px, 32, 32, &dab, Some(&tip));
         // Bottom-right quadrant of the dab bounds painted, top-left empty.
@@ -1174,5 +1261,24 @@ mod tests {
         cfg.jitter = 0.0;
         let c = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 50.0, 0.0, 1.0);
         assert!(c.iter().all(|d| d.y.abs() < 1e-6));
+    }
+
+    #[test]
+    fn trail_stabilizer_smooths() {
+        // Zigzag input: strong factor must reduce lateral variance.
+        let trail: Vec<(f32, f32)> = (0..20)
+            .map(|i| (i as f32 * 10.0, if i % 2 == 0 { 8.0 } else { -8.0 }))
+            .collect();
+        let raw_var: f32 = trail.iter().map(|(_, y)| y * y).sum::<f32>() / trail.len() as f32;
+        let mut sm_var = 0.0;
+        for end in 1..=trail.len() {
+            let (_, y) = stabilize_trail(&trail[..end], 0.7);
+            sm_var += y * y;
+        }
+        sm_var /= trail.len() as f32;
+        assert!(sm_var < raw_var * 0.5, "raw {raw_var} smoothed {sm_var}");
+        // Factor 0 returns the latest point exactly.
+        assert_eq!(stabilize_trail(&trail, 0.0), trail[trail.len() - 1]);
+        assert_eq!(stabilize_trail(&[], 0.7), (0.0, 0.0));
     }
 }

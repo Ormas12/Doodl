@@ -11,26 +11,46 @@ Single binary crate (`canvasforge`), immediate-mode UI via `eframe`/`egui` 0.36 
 - Tools (SVG icon bar + shortcuts): Brush (`B`), Pencil (`P`), Eraser (`E`),
   Line (`L`), Rectangle (`U`), Ellipse (`O`), Fill (`G`, 4-connected flood fill,
   tolerance 12), Eyedropper/Picker (`I`, samples the composite and switches back to Brush),
-  Rect Select (`M`), Move (`V`), Hand (`H`).
+  Select (`M`: rectangle, ellipse, lasso, polygon, smooth-curve modes),
+  Move (`V`), Crop (`C`), Hand (`H`).
 - Shapes paint with the current brush size/color; optional solid fill; `Shift`
   constrains rectangles to squares and ellipses to circles. Live preview + undoable commit.
-- Selection: marching-ants rect, Select All (`Ctrl+A`), Delete, copy/cut/paste
-  (`Ctrl+C/X/V`, paste lands on a new layer with Move active), move selection or
-  whole layer with `V`. All edits are single undo steps.
-- Twelve presets: Soft/Hard Brush, Pencil, Pixel Pen, Ink Pen, Marker, Airbrush,
-  Spray, Chalk, Dry Brush, Eraser, Soft Eraser — each sets size + behavior, with
-  active-preset highlight and quick size buttons (2–128 px).
+- Selection: marching-ants for every shape; Select All (`Ctrl+A`), Delete,
+  copy/cut/paste (`Ctrl+C/X/V`, paste lands on a new layer with Move active),
+  move masked selections or whole layers with `V`. Polygon/smooth close with
+  `Enter` or by clicking near the start point. All edits are single undo steps.
+- Crop (`C`): drag a rect on canvas or type X/Y/W/H in the top bar, then Apply.
+  Undoable, clamped to the canvas.
+- Fifteen presets: Soft/Hard Brush, Pencil, Pixel Pen, Ink Pen, Marker, Watercolor,
+  Airbrush, Spray, Chalk, Dry Brush, Grain, Rough Ink, Eraser, Soft Eraser — each
+  sets size + behavior, with active-preset highlight, quick size buttons (2–128 px),
+  and a live pressure-taper stroke preview.
+  Per-dab Texture (jitter) slider randomizes position/size/opacity for grain.
+- Brush tips: import any PNG as an alpha stamp (left panel → Tips → Import PNG).
+  Transparency is used when present, otherwise dark-on-light art is inverted.
+  Tips persist across restarts; free PNG tip sets from the web work.
+- Brush bundles: save/load shareable `.cfbrush` files (settings + tip), and import
+  Krita `.kpp` presets with a printed mapping report (size/opacity/spacing/hardness
+  + referenced tip; Krita-only dynamics are counted, never silently mis-mapped).
+  Proprietary formats (`.abr`, `.brush`/`.brushset`, `.sut`, `.tos`) have no open
+  spec — the app rejects them with per-format PNG workarounds instead of corrupt
+  imports.
 - Brush controls: size (0.5–500 px, `[` / `]` steps of 4), opacity, hardness, spacing,
-  stabilizer (exponential moving-average smoothing, slider 0.0–0.9), pressure→size and
-  pressure→opacity toggles (only effective when the backend reports pressure; otherwise 1.0).
-- FG/BG colors with swap (`X`), HEX + RGB + alpha editors.
-- Circular brush cursor preview; full-canvas checkerboard transparency baked into the
-  display composite; status bar with canvas coordinates, pressure readout, layer
-  position, selection readout, and undo depth.
+  pressure→size and pressure→opacity toggles driven by the live Windows pen hook
+  (pressure 0..1, tilt readout, inverted-eraser end); mouse reads 1.0.
+- FG/BG colors with swap (`X`): quick swatches bottom-left plus a full editor with
+  Wheel / Square / Triangle picker models, HEX, RGB, and alpha.
+- Stabilizer section (left sidebar): Off/Low/Med/High + slider. Windowed-trail
+  averaging — uniform at any brush size; higher values trade slight delay for smoothness.
+- Status bar with canvas coordinates, pressure readout, layer position,
+  selection readout, undo depth, and a performance overlay (frame/composite/
+  upload ms + debug/release tag; toggle in View menu).
 
 **Layers**
 
-- Add, duplicate, delete (last layer protected), raise/lower, merge down, flatten.
+- Thumbnail rows (live previews), visibility eye, blend + opacity readout.
+- Add / Delete buttons; Duplicate, Merge down, Raise, Lower, Rename, Delete in the
+  right-click menu; drag rows to reorder. All undoable.
 - Per-layer visibility, opacity, rename, and 9 blend modes: Normal, Multiply, Screen,
   Overlay, Darken, Lighten, Difference, Add, Subtract.
 - Clear layer, fill layer with FG, flip horizontal/vertical (whole document).
@@ -93,7 +113,8 @@ deferred to a later iteration (see `docs/ROADMAP.md`).
 |---|---|
 | `B` / `P` / `E` | Brush / Pencil / Eraser |
 | `L` / `U` / `O` | Line / Rectangle / Ellipse (Shift constrains) |
-| `M` / `V` | Rect select / Move |
+| `M` / `V` / `C` | Select / Move / Crop |
+| `Enter` | Close polygon / smooth selection |
 | `Del` / `Ctrl+C/X/V` | Delete / copy / cut / paste selection |
 | `G` / `I` / `H` | Fill / Picker / Hand |
 | `[` / `]` | Brush size down / up |
@@ -136,7 +157,7 @@ into place atomically (`platform::atomic_replace`).
 
 - **No tilt support** — reserved in `PointerSample::tilt` (`None` always); the UI offers nothing.
 - **sRGB only** — blending/compositing in display space; no linear-light pipeline, no color management.
-- **No selection / transform tools yet** (move/scale/rotate selections don't exist).
+- **No ellipse/lasso selections or selection scale/rotate yet** (rect select/move only).
 - **No canvas rotation** (flips only) and no resize/crop of an existing document (size is set at New).
 - **Pressure only when the backend reports it** — `egui_pressure()` currently returns `None`,
   so pressure reads 1.0 on mouse/unsupported tablets; the UI says so honestly.

@@ -16,8 +16,10 @@ text field (`egui_wants_keyboard_input` guard), except where noted.
 | `O` | Ellipse | Drag to preview; `Fill` checkbox for solid; `Shift` = circle |
 | `G` | Fill | Click canvas to flood-fill active layer with FG (tolerance 12) |
 | `I` | Eyedropper / Picker | Click canvas to pick composite color; auto-switches back to Brush |
-| `M` | Rect select | Drag to define; marching ants; `Del` clears, `Ctrl+C/X/V` copy/cut/paste |
+| `M` | Select (mode in top bar: Rectangle / Ellipse / Lasso / Polygon / Smooth) |
 | `V` | Move | Drag inside selection to move it, otherwise moves the whole active layer |
+| `C` | Crop | Drag a rect, or type X/Y/W/H in the top bar, then Apply |
+| `Enter` | Close polygon / smooth-curve selection |
 | `H` | Hand | Drag to pan (same as middle-drag) |
 
 ## Selection / clipboard

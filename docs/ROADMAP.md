@@ -4,18 +4,20 @@ Ordered by user value vs. effort. Effort scale: **S** (< 1 day), **M** (days), *
 No benchmark numbers are claimed; measure before/after with the target canvas sizes in
 `ARCHITECTURE.md` (HD → 4K, multi-layer).
 
-## 1. Selections + transforms (L → M remaining)
+## 1. Selections + transforms (M remaining)
 
-Rect select, move, copy/cut/paste, delete, and Select All shipped (marching ants,
-rect-diff undo). Still open: ellipse/lasso masks, and scale/rotate of selections.
-- Depends on: new `selection.rs` mask type for non-rectangular masks.
+Rect/ellipse/lasso/polygon/smooth-curve select, masked move/copy/cut/paste/delete,
+and crop-to-rect shipped (marching ants, rect-diff undo). Still open: selection
+scale/rotate.
+- Depends on: transform gizmo in `canvas_area` reusing the mask pipeline.
 - Effort: **M**.
 
-## 2. Canvas resize / crop UI (S–M)
+## 2. Canvas resize UI (S)
 
-Scale-canvas and crop-to-rectangle for the existing document (size is currently New-dialog-only).
-- Depends on: `Document` resample/crop op + `Structure` history entry (patterns already exist).
-- Effort: **S–M**.
+Crop shipped (drag or typed X/Y/W/H + Apply, undoable). Remaining: scale-canvas
+(resample) for the existing document.
+- Depends on: `Document` resample op + `Structure` history entry (patterns already exist).
+- Effort: **S**.
 
 ## 3. Canvas rotation (M)
 
@@ -23,13 +25,12 @@ Arbitrary view rotation (display-only first, e.g. `R`-drag), later destructive r
 - Depends on: viewport transform in `canvas_area`; destructive path reuses resize machinery (#2).
 - Effort: **M**.
 
-## 4. Tile-based incremental composite + partial texture upload (M–L)
+## 4. Finer partial refresh (S–M, follow-up)
 
-Composite only dirty tiles (`TILE_SIZE = 256` already reserved in `common.rs`) and re-upload
-sub-rects instead of full `composite()` + full texture `set` per edit.
-- Depends on: dirty-tile tracking from stroke bounds (already accumulated), `egui` partial
-  texture updates.
-- Effort: **M–L**; biggest perf win for 4K multi-layer work.
+Dirty-rect composite + `set_partial` texture upload shipped. Remaining: below-cache
+already skips untouched layers on full refreshes; move whole-layer drags and flood
+fills still take the full path — acceptable, revisit with 4K measurements from the
+in-app perf overlay.
 
 ## 5. Background save threads (M)
 
@@ -38,21 +39,19 @@ busy indicator; keep temp-file + `atomic_replace` protocol unchanged.
 - Depends on: snapshot-or-clone handoff to worker (layer bytes are already owned `Vec<u8>`).
 - Effort: **M**.
 
-## 6. Windows Pointer-API pressure / tilt (M)
+## 6. Windows pen pressure / tilt (shipped, extend)
 
-Bypass `winit` for pen packets to get real pressure (feeds existing `pressure_size` /
-`pressure_opacity` curves) and tilt (reserved `PointerSample::tilt`, currently always `None`).
-Then flip `pressure_available()` to report honestly.
-- Depends on: `input.rs` backend abstraction (already shaped for it), platform-specific code
-  behind `#[cfg(windows)]`.
-- Effort: **M**.
+Bypassed `winit` with a `GWLP_WNDPROC` pointer hook (`platform_win.rs`): real
+pressure (size + opacity curves), tilt readout, and inverted-eraser end. Remaining:
+tilt-driven dynamics (size/opacity/rotation), per-monitor pen calibration notes.
+- Effort: **S–M**.
 
-## 7. Brush texture / grain (M)
+## 7. Brush texture / grain (M → S remaining)
 
-Grain/noise mask and spacing jitter per dab for natural-media feel.
-- Depends on: `BrushConfig` extensions + `apply_dab` mask path (standalone `brush` module,
-  no document coupling — easy to test).
-- Effort: **M**.
+Per-dab jitter (position/size/opacity) and PNG alpha-tip stamps shipped, with tip
+persistence. Remaining: tip rotation/scatter controls, spacing jitter, preset
+sharing (export/import tip bundles).
+- Effort: **S**.
 
 ## 8. Symmetry + stabilizer presets (S)
 
