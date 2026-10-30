@@ -54,7 +54,11 @@ impl DocSnapshot {
     }
 
     fn bytes(&self) -> usize {
-        self.layers.iter().map(|l| l.pixels.len()).sum::<usize>() + 1024
+        self.layers
+            .iter()
+            .map(|l| l.pixels.len() + l.mask.as_ref().map_or(0, |m| m.len()))
+            .sum::<usize>()
+            + 1024
     }
 }
 
@@ -69,6 +73,14 @@ enum Cmd {
         before: DocSnapshot,
         after: DocSnapshot,
     },
+    /// Mask-paint edit: one byte per pixel of `rect` for `layer_id`'s mask.
+    Mask {
+        label: String,
+        layer_id: Uuid,
+        rect: IRect,
+        before: Vec<u8>,
+        after: Vec<u8>,
+    },
 }
 
 impl Cmd {
@@ -76,6 +88,7 @@ impl Cmd {
         match self {
             Self::Pixels { diff, .. } => diff.before.len() + diff.after.len() + 256,
             Self::Structure { before, after, .. } => before.bytes() + after.bytes() + 256,
+            Self::Mask { before, after, .. } => before.len() + after.len() + 256,
         }
     }
 
@@ -83,6 +96,7 @@ impl Cmd {
         match self {
             Self::Pixels { label, .. } => label,
             Self::Structure { label, .. } => label,
+            Self::Mask { label, .. } => label,
         }
     }
 }
@@ -145,6 +159,16 @@ impl UndoStack {
         self.redo.last().map(|c| c.label())
     }
 
+    /// Labels of applied steps, oldest first.
+    pub fn undo_labels(&self) -> Vec<&str> {
+        self.undo.iter().map(|c| c.label()).collect()
+    }
+
+    /// Labels of undone steps, in the order they would be redone.
+    pub fn redo_labels(&self) -> Vec<&str> {
+        self.redo.iter().rev().map(|c| c.label()).collect()
+    }
+
     pub fn memory_bytes(&self) -> usize {
         self.bytes
     }
@@ -205,6 +229,29 @@ impl UndoStack {
         true
     }
 
+    /// Record a mask-paint edit. `rect` must be canvas-clamped and `before`/`after`
+    /// hold one byte per pixel of it.
+    pub fn push_mask(
+        &mut self,
+        label: impl Into<String>,
+        layer_id: Uuid,
+        rect: IRect,
+        before: Vec<u8>,
+        after: Vec<u8>,
+    ) -> bool {
+        if rect.is_empty() || before.is_empty() || before == after {
+            return false;
+        }
+        self.push_cmd(Cmd::Mask {
+            label: label.into(),
+            layer_id,
+            rect,
+            before,
+            after,
+        });
+        true
+    }
+
     /// Record a structural change. Caller applies the mutation between
     /// `capture_before` semantics: pass a closure? To keep call sites simple,
     /// we expose begin/end: snapshot before, mutate, then commit after.
@@ -256,6 +303,17 @@ impl UndoStack {
             Cmd::Structure { before, .. } => {
                 before.restore(doc);
             }
+            Cmd::Mask {
+                layer_id,
+                rect,
+                before,
+                ..
+            } => {
+                let idx = doc
+                    .find_layer(*layer_id)
+                    .ok_or_else(|| ForgeError::History("Undo: layer no longer exists".into()))?;
+                doc.put_mask_rect(idx, rect, before)?;
+            }
         }
         self.bytes = self.bytes.saturating_sub(cmd.bytes());
         // Move to redo (account bytes there? we track total of undo only for
@@ -285,6 +343,17 @@ impl UndoStack {
             Cmd::Structure { after, .. } => {
                 after.restore(doc);
             }
+            Cmd::Mask {
+                layer_id,
+                rect,
+                after,
+                ..
+            } => {
+                let idx = doc
+                    .find_layer(*layer_id)
+                    .ok_or_else(|| ForgeError::History("Redo: layer no longer exists".into()))?;
+                doc.put_mask_rect(idx, rect, after)?;
+            }
         }
         self.bytes = self.bytes.saturating_sub(cmd.bytes());
         self.bytes += cmd.bytes();
@@ -310,6 +379,32 @@ mod tests {
         d.fill_active_layer([255, 0, 0, 255]);
         d.mark_saved();
         d
+    }
+
+    #[test]
+    fn mask_stroke_undo_redo_restores() {
+        let mut doc = red_doc();
+        doc.set_mask(0, vec![0u8; 16 * 16]).unwrap();
+        let mut hist = UndoStack::new();
+        let rect = IRect::new(2, 2, 4, 4);
+        let before = doc.mask_rect(0, &rect).unwrap();
+        let after = vec![255u8; 16];
+        doc.put_mask_rect(0, &rect, &after).unwrap();
+        assert!(hist.push_mask("Mask paint", doc.layers[0].id, rect, before.clone(), after.clone()));
+        hist.undo(&mut doc).unwrap();
+        assert_eq!(doc.mask_rect(0, &rect).unwrap(), before);
+        hist.redo(&mut doc).unwrap();
+        assert_eq!(doc.mask_rect(0, &rect).unwrap(), after);
+        assert_eq!(doc.mask_rect(0, &IRect::new(0, 0, 1, 1)).unwrap(), vec![0u8]);
+    }
+
+    #[test]
+    fn put_mask_rect_rejects_unclamped_rect() {
+        let mut doc = red_doc();
+        doc.set_mask(0, vec![0u8; 16 * 16]).unwrap();
+        assert!(doc
+            .put_mask_rect(0, &IRect::new(14, 14, 4, 4), &[255u8; 16])
+            .is_err());
     }
 
     #[test]

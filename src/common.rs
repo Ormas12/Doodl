@@ -1,4 +1,4 @@
-//! Shared types, errors, and diagnostics for CanvasForge.
+//! Shared types, errors, and diagnostics for Doodl.
 
 use std::fmt;
 

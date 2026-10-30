@@ -1,31 +1,248 @@
-//! CanvasForge application: window, UI panels, canvas viewport, stroke loop.
+//! Doodl application: window, UI panels, canvas viewport, stroke loop.
 //! Targets eframe/egui 0.36 (Panel + MenuBar + App::ui API).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions, Vec2};
 use uuid::Uuid;
 
-use crate::brush::{build_dabs, default_presets, BrushConfig, BrushPreset, BrushTip, BrushTool};
-use crate::common::{ForgeError, IRect};
-use crate::document::{BelowCache, BlendMode, Document};
+use crate::brush::{
+    build_dabs, default_presets, mirror_dabs, BrushConfig, BrushPreset, BrushTip, BrushTool, Dab,
+    MirrorMode,
+};
+use crate::common::{rgb_to_hsv, ForgeError, IRect};
+use crate::document::{BelowCache, BlendMode, Document, Layer};
 use crate::history::UndoStack;
-use crate::selection::{Selection, SelectionShape};
+use crate::perspective;
+use crate::selection::{
+    composite_transformed, transformed_selection, xform_aabb, Selection, SelectionShape, Xform,
+};
+
+/// Which part of the crop rectangle a drag is grabbing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CropHandle {
+    CornerNW,
+    CornerNE,
+    CornerSW,
+    CornerSE,
+    North,
+    South,
+    East,
+    West,
+    Move,
+}
+
+/// Hit-test the crop rectangle's handles in screen space. Edges/corners
+/// win over the interior so a thin frame is still grabbable when zoomed out.
+/// Returns `None` for presses outside the frame so they cannot shift it.
+fn crop_hit_test(
+    rect: &IRect,
+    img_rect: egui::Rect,
+    zoom: f32,
+    p: egui::Pos2,
+) -> Option<CropHandle> {
+    let tol = 9.0 / zoom.max(0.05);
+    let min = egui::pos2(
+        img_rect.min.x + rect.x as f32 * zoom,
+        img_rect.min.y + rect.y as f32 * zoom,
+    );
+    let max = egui::pos2(
+        img_rect.min.x + (rect.x + rect.w as i32) as f32 * zoom,
+        img_rect.min.y + (rect.y + rect.h as i32) as f32 * zoom,
+    );
+    let near_l = (p.x - min.x).abs() <= tol;
+    let near_r = (p.x - max.x).abs() <= tol;
+    let near_t = (p.y - min.y).abs() <= tol;
+    let near_b = (p.y - max.y).abs() <= tol;
+    match (near_l, near_r, near_t, near_b) {
+        (true, _, true, _) => Some(CropHandle::CornerNW),
+        (_, true, true, _) => Some(CropHandle::CornerNE),
+        (true, _, _, true) => Some(CropHandle::CornerSW),
+        (_, true, _, true) => Some(CropHandle::CornerSE),
+        (true, _, _, _) => Some(CropHandle::West),
+        (_, true, _, _) => Some(CropHandle::East),
+        (_, _, true, _) => Some(CropHandle::North),
+        (_, _, _, true) => Some(CropHandle::South),
+        _ => {
+            if p.x > min.x && p.x < max.x && p.y > min.y && p.y < max.y {
+                Some(CropHandle::Move)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Apply a crop-handle drag from `from` to `to` (canvas pixel coords),
+/// keeping the rect at least 1x1. Document clamping happens in the caller.
+fn crop_adjust(rect: IRect, handle: CropHandle, from: (f32, f32), to: (f32, f32)) -> IRect {
+    let dx = (to.0 - from.0).round() as i32;
+    let dy = (to.1 - from.1).round() as i32;
+    let (mut nx0, mut ny0) = (rect.x, rect.y);
+    let (mut nx1, mut ny1) = (rect.x + rect.w as i32, rect.y + rect.h as i32);
+    match handle {
+        CropHandle::Move => {
+            nx0 += dx;
+            ny0 += dy;
+            nx1 += dx;
+            ny1 += dy;
+        }
+        CropHandle::CornerNW => {
+            nx0 += dx;
+            ny0 += dy;
+        }
+        CropHandle::CornerNE => {
+            nx1 += dx;
+            ny0 += dy;
+        }
+        CropHandle::CornerSW => {
+            nx0 += dx;
+            ny1 += dy;
+        }
+        CropHandle::CornerSE => {
+            nx1 += dx;
+            ny1 += dy;
+        }
+        CropHandle::West => nx0 += dx,
+        CropHandle::East => nx1 += dx,
+        CropHandle::North => ny0 += dy,
+        CropHandle::South => ny1 += dy,
+    }
+    // Never degenerate: push the moving edge past the fixed one.
+    if nx1 <= nx0 {
+        if matches!(
+            handle,
+            CropHandle::CornerNW | CropHandle::CornerSW | CropHandle::West | CropHandle::Move
+        ) {
+            nx0 = nx1 - 1;
+        } else {
+            nx1 = nx0 + 1;
+        }
+    }
+    if ny1 <= ny0 {
+        if matches!(
+            handle,
+            CropHandle::CornerNW | CropHandle::CornerNE | CropHandle::North | CropHandle::Move
+        ) {
+            ny0 = ny1 - 1;
+        } else {
+            ny1 = ny0 + 1;
+        }
+    }
+    IRect::new(nx0, ny0, (nx1 - nx0) as u32, (ny1 - ny0) as u32)
+}
+
+/// Keep a crop rect inside the document: clamp its size to the document and
+/// its position so it always fits. Never rejects (an off-canvas edit simply
+/// stops at the edge instead of cancelling).
+fn crop_clamp_to_doc(r: IRect, dw: u32, dh: u32) -> IRect {
+    let w = (r.w as i32).min(dw as i32).max(1);
+    let h = (r.h as i32).min(dh as i32).max(1);
+    let x = r.x.clamp(0, (dw as i32 - w).max(0));
+    let y = r.y.clamp(0, (dh as i32 - h).max(0));
+    IRect::new(x, y, w as u32, h as u32)
+}
 
 /// Color picker model for the right-panel Color section.
+/// The hue wheel is always shown as a ring around the picker
+/// (no way to hide it), so there is no standalone "Wheel" mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColorMode {
-    Wheel,
     Square,
     Triangle,
+}
+
+/// Which region of the color wheel a pointer press landed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorZone {
+    /// Hue annulus around the outside.
+    Ring,
+    /// Saturation/value square or triangle in the middle.
+    Picker,
+}
+
+/// Which region of the wheel a press at `p` fell in, relative to the wheel's
+/// `center` and its full width `outer`. The split sits in the empty gutter
+/// between the two controls: the picker's corners reach ~0.62 of the radius,
+/// the ring starts at 0.79 (see `hue_ring_image`), so 0.70 never misclassifies
+/// an honest press — and because it is only ever asked about the PRESS point,
+/// a drag that crosses into the other region keeps its zone.
+pub(crate) fn color_zone_at(p: egui::Pos2, center: egui::Pos2, outer: f32) -> ColorZone {
+    let dx = p.x - center.x;
+    let dy = p.y - center.y;
+    let r = (dx * dx + dy * dy).sqrt() / (outer * 0.5).max(1.0);
+    if r >= 0.70 {
+        ColorZone::Ring
+    } else {
+        ColorZone::Picker
+    }
+}
+
+/// App theme: drives egui visuals and the canvas checker tones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Theme {
+    Dark,
+    Light,
+}
+
+/// GPU rendering backend preference (applied on next launch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum RendererChoice {
+    Auto,
+    OpenGl,
+    Wgpu,
+}
+
+/// Transparency checker style for the canvas backdrop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckerStyle {
+    /// Flat theme-coloured background.
+    Off,
+    Dark,
+    Light,
+}
+
+/// Persisted app settings (Edit > Settings).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct AppSettings {
+    pub(crate) theme: Theme,
+    pub(crate) checkerboard: bool,
+    pub(crate) renderer: RendererChoice,
+    /// Preferred GPU name ("" = automatic).
+    pub(crate) preferred_gpu: String,
+    /// Shows the pressure tuning controls in the brush panel.
+    pub(crate) show_pressure_controls: bool,
+    /// Shows what you are editing in Discord (Rich Presence).
+    pub(crate) discord_rpc: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Dark,
+            checkerboard: true,
+            renderer: RendererChoice::Auto,
+            preferred_gpu: String::new(),
+            show_pressure_controls: false,
+            discord_rpc: true,
+        }
+    }
+}
+
+/// One detected display adapter.
+#[derive(Debug, Clone)]
+struct GpuInfo {
+    name: String,
+    /// Reported dedicated video memory in bytes (driver-queried).
+    vram: u64,
 }
 
 impl ColorMode {
     fn name(&self) -> &'static str {
         match self {
-            Self::Wheel => "Wheel",
             Self::Square => "Square",
             Self::Triangle => "Triangle",
         }
@@ -118,6 +335,8 @@ struct ActiveStroke {
     layer_idx: usize,
     before_full: Vec<u8>,
     bounds: Option<IRect>,
+    /// Max alpha laid so far per canvas pixel (see `brush::stamp_dab`).
+    cover: Vec<u8>,
     last_canvas: (f32, f32),
     last_pressure: f32,
     smoothed: (f32, f32),
@@ -125,6 +344,304 @@ struct ActiveStroke {
     trail: Vec<(f32, f32)>,
     /// True if any dab was laid with the pen's eraser end.
     pen_erase: bool,
+    /// Arc length laid so far and the last dab centre, for the start ease.
+    arc: f32,
+    arc_pos: (f32, f32),
+    /// Blend length for the start ease and end taper (see `stroke_ease_len`).
+    ease_len: f32,
+    /// The last dab laid, which the end taper continues from.
+    last_dab: Option<Dab>,
+    /// Mask-paint mode: the layer mask before the stroke (one byte per pixel).
+    mask_before: Vec<u8>,
+    /// Mask-paint mode: full-canvas RGBA scratch with R=G=B=mask value and
+    /// A=255. Dabs are stamped here and their R channel is copied to the mask.
+    mask_px: Option<Vec<u8>>,
+}
+
+/// Width of the canvas rulers in px (the strip reserved on the top and left).
+const RULER_W: f32 = 26.0;
+/// Licence texts compiled into the exe so a single-file build carries them.
+const THIRD_PARTY_LICENSES: &str = include_str!("../THIRD_PARTY_LICENSES.md");
+const DOODL_LICENSE_MIT: &str = include_str!("../LICENSE-MIT");
+const DOODL_LICENSE_APACHE: &str = include_str!("../LICENSE-APACHE");
+/// Fixed starter swatches shown before any recent colours.
+const DEFAULT_SWATCHES: [[u8; 3]; 10] = [
+    [0, 0, 0],
+    [64, 64, 64],
+    [128, 128, 128],
+    [192, 192, 192],
+    [255, 255, 255],
+    [255, 0, 0],
+    [255, 255, 0],
+    [0, 255, 0],
+    [0, 128, 255],
+    [128, 0, 255],
+];
+const RECENT_COLORS_MAX: usize = 12;
+
+/// Tab names for the New document presets, in display order.
+const NEW_DOC_GROUPS: [&str; 4] = ["Screens", "Social", "Print", "Art"];
+
+/// (tab, name, width, height) in pixels. Print sizes are at 300 dpi.
+const NEW_DOC_PRESETS: &[(&str, &str, u32, u32)] = &[
+    ("Screens", "HD", 1920, 1080),
+    ("Screens", "QHD", 2560, 1440),
+    ("Screens", "4K UHD", 3840, 2160),
+    ("Screens", "Laptop", 1440, 900),
+    ("Screens", "Ultrawide", 3440, 1440),
+    ("Screens", "Phone", 1080, 2400),
+    ("Screens", "Tablet", 2048, 1536),
+    ("Social", "Instagram post", 1080, 1080),
+    ("Social", "Instagram story", 1080, 1920),
+    ("Social", "YouTube thumb", 1280, 720),
+    ("Social", "X header", 1500, 500),
+    ("Social", "Facebook cover", 1640, 624),
+    ("Social", "Twitch banner", 1200, 480),
+    ("Social", "Pinterest pin", 1000, 1500),
+    ("Print", "A4", 2480, 3508),
+    ("Print", "A5", 1748, 2480),
+    ("Print", "A3", 3508, 4961),
+    ("Print", "US Letter", 2550, 3300),
+    ("Print", "Postcard 4x6", 1200, 1800),
+    ("Print", "Photo 5x7", 1500, 2100),
+    ("Art", "Square", 2048, 2048),
+    ("Art", "Concept 3:2", 3000, 2000),
+    ("Art", "Storyboard 4:3", 1024, 768),
+    ("Art", "Comic page", 2000, 3000),
+    ("Art", "Manga B5", 1816, 2578),
+];
+
+/// Clickable preset tile: a to-scale rectangle of the canvas size, its name
+/// and its pixel size. Returns true when clicked.
+fn preset_tile(ui: &mut egui::Ui, name: &str, w: u32, h: u32, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(132.0, 124.0), egui::Sense::click());
+    let visuals = ui.visuals().clone();
+    let bg = if selected {
+        visuals.selection.bg_fill
+    } else if resp.hovered() {
+        visuals.widgets.hovered.bg_fill
+    } else {
+        visuals.faint_bg_color
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, bg);
+
+    // Fit the canvas aspect into a 116×80 well so relative sizes read at a glance.
+    let well = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(116.0, 80.0));
+    let aspect = w as f32 / h as f32;
+    let (bw, bh) = if aspect >= 116.0 / 80.0 {
+        (116.0, 116.0 / aspect)
+    } else {
+        (80.0 * aspect, 80.0)
+    };
+    let mock = egui::Rect::from_center_size(well.center(), egui::vec2(bw, bh));
+    painter.rect_filled(mock, 2.0, egui::Color32::WHITE);
+    painter.rect_stroke(
+        mock,
+        2.0,
+        egui::Stroke::new(1.0, visuals.text_color()),
+        egui::StrokeKind::Inside,
+    );
+
+    let text_color = if selected {
+        visuals.selection.stroke.color
+    } else {
+        visuals.text_color()
+    };
+    painter.text(
+        egui::pos2(rect.center().x, rect.bottom() - 32.0),
+        egui::Align2::CENTER_CENTER,
+        name,
+        egui::FontId::proportional(12.0),
+        text_color,
+    );
+    painter.text(
+        egui::pos2(rect.center().x, rect.bottom() - 16.0),
+        egui::Align2::CENTER_CENTER,
+        format!("{w} x {h} px"),
+        egui::FontId::proportional(11.0),
+        text_color,
+    );
+    resp.clicked()
+}
+
+/// Decodes the start-screen artwork, downscaled so it costs little memory.
+fn welcome_art_image() -> Option<egui::ColorImage> {
+    const ART: &[u8] = include_bytes!("../assets/icons/image 1.png");
+    let img = image::load_from_memory(ART).ok()?.resize(512, 768, image::imageops::FilterType::Lanczos3);
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        rgba.as_raw(),
+    ))
+}
+
+/// Moves `c` to the front of the recent list. Colours already in the starter
+/// swatches are skipped, and each colour appears at most once.
+fn push_recent_color(recent: &mut Vec<[u8; 3]>, c: [u8; 3]) {
+    if DEFAULT_SWATCHES.contains(&c) || recent.first() == Some(&c) {
+        return;
+    }
+    recent.retain(|x| *x != c);
+    recent.insert(0, c);
+    recent.truncate(RECENT_COLORS_MAX);
+}
+
+/// One colour chip: filled square with a border that shows the active colour.
+fn swatch_button(ui: &mut egui::Ui, rgb: [u8; 3], selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    let stroke = if selected {
+        egui::Stroke::new(2.0, Color32::WHITE)
+    } else {
+        egui::Stroke::new(1.0, Color32::from_gray(90))
+    };
+    painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
+    resp.on_hover_text(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
+}
+
+/// An imported reference picture drawn over the canvas. Display only: it is
+/// not composited into layers, saved, or exported.
+pub struct ReferenceImage {
+    tex: TextureHandle,
+    /// Top-left in canvas px.
+    pos: (f32, f32),
+    scale: f32,
+    opacity: f32,
+    visible: bool,
+    /// While on, a canvas drag moves the reference instead of driving tools.
+    move_mode: bool,
+    /// Locked references ignore move drags and can't be nudged by the X/Y fields.
+    locked: bool,
+}
+
+impl ReferenceImage {
+    /// On-canvas size in canvas px, after scale.
+    fn size(&self) -> (f32, f32) {
+        let [w, h] = self.tex.size();
+        (w as f32 * self.scale, h as f32 * self.scale)
+    }
+}
+
+/// Canvas px between ruler labels: the smallest 1-2-5 step that keeps labels
+/// at least 48 screen px apart.
+fn ruler_step(zoom: f32) -> u32 {
+    const STEPS: [u32; 12] = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
+    STEPS
+        .into_iter()
+        .find(|&s| s as f32 * zoom >= 48.0)
+        .unwrap_or(5000)
+}
+
+/// Authored rotation of the brush tip when it turns with the stroke. Mirror
+/// copies only reflect a heading for such tips; others keep their angle.
+fn turning_tip_rot(tip: Option<&BrushTip>) -> Option<f32> {
+    tip.filter(|t| t.valid() && t.turns_with_stroke())
+        .map(|t| t.rotation)
+}
+
+/// Stamps `dabs` into a layer, growing `bounds` by each dab's extent. Returns
+/// the union of this call's extents for a partial display refresh.
+#[allow(clippy::too_many_arguments)]
+fn stamp_dabs(
+    pixels: &mut [u8],
+    w: u32,
+    h: u32,
+    dabs: &[Dab],
+    tip: Option<&BrushTip>,
+    clip: Option<&Selection>,
+    cover: &mut [u8],
+    bounds: &mut Option<IRect>,
+) -> Option<IRect> {
+    let mut local: Option<IRect> = None;
+    for d in dabs {
+        crate::brush::stamp_dab(pixels, w, h, d, tip, clip, Some(&mut *cover));
+        let (ex, ey) = crate::brush::dab_extent(d, tip);
+        let x0 = (d.x - ex).floor() as i32 - 1;
+        let y0 = (d.y - ey).floor() as i32 - 1;
+        let x1 = (d.x + ex).ceil() as i32 + 1;
+        let y1 = (d.y + ey).ceil() as i32 + 1;
+        let dr = IRect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
+        *bounds = Some(match *bounds {
+            Some(b) => b.union(&dr),
+            None => dr,
+        });
+        local = Some(match local {
+            Some(b) => b.union(&dr),
+            None => dr,
+        });
+    }
+    local
+}
+
+/// Stamps a stroke's dabs. Normally that is the layer's pixels. In mask-paint
+/// mode the dabs go to the mask scratch (eraser flags cleared, since painting
+/// white is what reveals) and the touched rect is copied back to the mask.
+#[allow(clippy::too_many_arguments)]
+fn stamp_stroke(
+    st: &mut ActiveStroke,
+    layer: &mut Layer,
+    w: u32,
+    h: u32,
+    dabs: &[Dab],
+    tip: Option<&BrushTip>,
+    clip: Option<&Selection>,
+) -> Option<IRect> {
+    let Some(mpx) = st.mask_px.as_mut() else {
+        return stamp_dabs(
+            &mut layer.pixels,
+            w,
+            h,
+            dabs,
+            tip,
+            clip,
+            &mut st.cover,
+            &mut st.bounds,
+        );
+    };
+    let painted: Vec<Dab> = dabs.iter().map(|d| Dab { eraser: false, ..*d }).collect();
+    let local = stamp_dabs(
+        mpx,
+        w,
+        h,
+        &painted,
+        tip,
+        clip,
+        &mut st.cover,
+        &mut st.bounds,
+    );
+    if let (Some(r), Some(mask)) = (local.and_then(|r| r.clamp(w, h)), layer.mask.as_mut()) {
+        for ry in 0..r.h as usize {
+            let row = (r.y as usize + ry) * w as usize + r.x as usize;
+            for i in row..row + r.w as usize {
+                mask[i] = mpx[i * 4];
+            }
+        }
+    }
+    local
+}
+
+/// Copies the `r` rect out of a one-byte-per-pixel plane `w` pixels wide.
+fn crop_plane(plane: &[u8], w: u32, r: IRect) -> Vec<u8> {
+    let w = w as usize;
+    let mut out = Vec::with_capacity(r.w as usize * r.h as usize);
+    for ry in 0..r.h as usize {
+        let row = (r.y as usize + ry) * w + r.x as usize;
+        out.extend_from_slice(&plane[row..row + r.w as usize]);
+    }
+    out
+}
+
+/// Direction the hand was moving at lift, from the raw trail. `None` when the
+/// pen has stopped, so no tail is invented for a stationary stroke.
+fn stroke_heading(trail: &[(f32, f32)]) -> Option<(f32, f32)> {
+    let end = *trail.last()?;
+    trail.iter().rev().skip(1).find_map(|p| {
+        let d = (end.0 - p.0, end.1 - p.1);
+        (d.0 * d.0 + d.1 * d.1 >= 4.0).then_some(d)
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +670,249 @@ struct MoveOp {
     dy: f32,
 }
 
+/// Free-transform session on the active selection, opened automatically while
+/// a rectangle selection exists. The selection stays as `origin` until commit;
+/// each frame the layer is rebuilt from `before_full` plus `src` placed through `xf`.
+struct XformOp {
+    layer_idx: usize,
+    tool: Tool,
+    before_full: Vec<u8>,
+    origin: Selection,
+    /// Masked selection pixels, bounds-sized.
+    src: Vec<u8>,
+    /// Half the source size, in canvas pixels.
+    half: (f32, f32),
+    start: Xform,
+    xf: Xform,
+    drag: Option<XformDrag>,
+    /// Canvas rect whose pixels may differ from `before_full`. Outside it the
+    /// layer is untouched, so each frame only restores and recomposites this area.
+    drawn: IRect,
+    /// Straight-alpha copy of `src` uploaded once; the drag previews it as a
+    /// textured quad so the document is only rewritten on commit.
+    tex: Option<TextureHandle>,
+    /// False when the selection is too large for a texture; the document is
+    /// then rewritten every frame instead.
+    gpu: bool,
+}
+
+/// Largest selection side previewed on the GPU. Above this the layer is
+/// recomposited per frame instead.
+const XFORM_GPU_MAX_SIDE: u32 = 8192;
+
+/// Free-distort (perspective) session on the active selection, or the whole
+/// layer when nothing is selected. Corners are canvas pixels in TL, TR, BR, BL
+/// order. The warp runs once per drag frame only when the selection is too large
+/// for a texture; otherwise the drag previews a subdivided textured mesh and the
+/// warp runs on commit.
+struct PerspOp {
+    layer_idx: usize,
+    tool: Tool,
+    before_full: Vec<u8>,
+    origin: Selection,
+    /// Masked selection pixels, bounds-sized.
+    src: Vec<u8>,
+    start: [(f32, f32); 4],
+    corners: [(f32, f32); 4],
+    drag: Option<PerspDrag>,
+    /// Canvas rect whose pixels may differ from `before_full`.
+    drawn: IRect,
+    tex: Option<TextureHandle>,
+    gpu: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PerspDrag {
+    Corner(usize),
+    /// `last` is the cursor position the translation has been applied up to.
+    Body { last: (f32, f32) },
+}
+
+/// Subdivisions per side of the perspective preview mesh.
+const PERSP_GRID: usize = 24;
+
+fn persp_bounds_corners(b: IRect) -> [(f32, f32); 4] {
+    let (x0, y0) = (b.x as f32, b.y as f32);
+    let (x1, y1) = (x0 + b.w as f32, y0 + b.h as f32);
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum XformGrab {
+    Body,
+    Rotate,
+    /// Edge or corner; each axis is -1, 0 or 1.
+    Handle(i8, i8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum XformDrag {
+    Move {
+        grab: (f32, f32),
+        start_pos: (f32, f32),
+    },
+    /// The opposite side stays pinned at `anchor`.
+    Scale {
+        ax: i8,
+        ay: i8,
+        anchor: (f32, f32),
+        s0: (f32, f32),
+    },
+    Rotate {
+        start_angle: f32,
+        start_rot: f32,
+    },
+}
+
+const XFORM_TOL_PX: f32 = 8.0;
+const XFORM_ROT_GAP_PX: f32 = 24.0;
+const XFORM_MIN_SCALE: f32 = 0.02;
+const XFORM_SNAP_RAD: f32 = std::f32::consts::PI / 12.0;
+
+/// Canvas position of the box point at axis fractions `ax`, `ay` (-1..=1).
+fn xform_point(xf: &Xform, half: (f32, f32), ax: f32, ay: f32) -> (f32, f32) {
+    xf.offset_to_canvas((ax * half.0 * xf.scale.0, ay * half.1 * xf.scale.1))
+}
+
+/// Carries the original selection outline through the box transform, so an
+/// ellipse or lasso shows its real shape while it moves.
+fn xform_outline(xf: &Xform, src_centre: (f32, f32), outline: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    outline
+        .iter()
+        .map(|&(x, y)| {
+            xf.offset_to_canvas((
+                (x - src_centre.0) * xf.scale.0,
+                (y - src_centre.1) * xf.scale.1,
+            ))
+        })
+        .collect()
+}
+
+/// The rotate knob sits `gap` canvas px above the top edge.
+fn xform_knob(xf: &Xform, half: (f32, f32), gap: f32) -> (f32, f32) {
+    xf.offset_to_canvas((0.0, -half.1 * xf.scale.1 - gap))
+}
+
+fn xform_grab_at(
+    xf: &Xform,
+    half: (f32, f32),
+    p: (f32, f32),
+    tol: f32,
+    gap: f32,
+) -> Option<XformGrab> {
+    let dist = |a: (f32, f32)| ((a.0 - p.0).powi(2) + (a.1 - p.1).powi(2)).sqrt();
+    if dist(xform_knob(xf, half, gap)) <= tol {
+        return Some(XformGrab::Rotate);
+    }
+    let mut best: Option<(f32, XformGrab)> = None;
+    for ay in -1i8..=1 {
+        for ax in -1i8..=1 {
+            if ax == 0 && ay == 0 {
+                continue;
+            }
+            let d = dist(xform_point(xf, half, ax as f32, ay as f32));
+            if d <= tol && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, XformGrab::Handle(ax, ay)));
+            }
+        }
+    }
+    if let Some((_, g)) = best {
+        return Some(g);
+    }
+    let o = xf.canvas_to_offset(p);
+    if o.0.abs() <= half.0 * xf.scale.0 && o.1.abs() <= half.1 * xf.scale.1 {
+        Some(XformGrab::Body)
+    } else {
+        None
+    }
+}
+
+fn xform_start_drag(
+    xf: &Xform,
+    half: (f32, f32),
+    grab: XformGrab,
+    p: (f32, f32),
+) -> XformDrag {
+    match grab {
+        XformGrab::Rotate => XformDrag::Rotate {
+            start_angle: (p.1 - xf.pos.1).atan2(p.0 - xf.pos.0),
+            start_rot: xf.rot,
+        },
+        XformGrab::Handle(ax, ay) => XformDrag::Scale {
+            ax,
+            ay,
+            anchor: xform_point(xf, half, -(ax as f32), -(ay as f32)),
+            s0: xf.scale,
+        },
+        XformGrab::Body => XformDrag::Move {
+            grab: p,
+            start_pos: xf.pos,
+        },
+    }
+}
+
+/// Transform after the cursor is at `p`. Scaling reads the cursor against the
+/// pinned anchor, so the result depends only on where the pointer is.
+fn xform_drag_to(
+    xf: &Xform,
+    drag: XformDrag,
+    half: (f32, f32),
+    p: (f32, f32),
+    shift: bool,
+) -> Xform {
+    match drag {
+        XformDrag::Move { grab, start_pos } => Xform {
+            pos: (start_pos.0 + p.0 - grab.0, start_pos.1 + p.1 - grab.1),
+            ..*xf
+        },
+        XformDrag::Rotate {
+            start_angle,
+            start_rot,
+        } => {
+            let ang = (p.1 - xf.pos.1).atan2(p.0 - xf.pos.0);
+            let mut rot = start_rot + (ang - start_angle);
+            if shift {
+                rot = (rot / XFORM_SNAP_RAD).round() * XFORM_SNAP_RAD;
+            }
+            Xform { rot, ..*xf }
+        }
+        XformDrag::Scale { ax, ay, anchor, s0 } => {
+            let (c, s) = (xf.rot.cos(), xf.rot.sin());
+            let (vx, vy) = (p.0 - anchor.0, p.1 - anchor.1);
+            let (lx, ly) = (vx * c + vy * s, -vx * s + vy * c);
+            let mut sx = if ax == 0 {
+                s0.0
+            } else {
+                ax as f32 * lx / (2.0 * half.0)
+            };
+            let mut sy = if ay == 0 {
+                s0.1
+            } else {
+                ay as f32 * ly / (2.0 * half.1)
+            };
+            sx = sx.abs().max(XFORM_MIN_SCALE);
+            sy = sy.abs().max(XFORM_MIN_SCALE);
+            if shift && ax != 0 && ay != 0 {
+                let (rx, ry) = (sx / s0.0, sy / s0.1);
+                let k = if (rx - 1.0).abs() >= (ry - 1.0).abs() {
+                    rx
+                } else {
+                    ry
+                };
+                sx = (s0.0 * k).max(XFORM_MIN_SCALE);
+                sy = (s0.1 * k).max(XFORM_MIN_SCALE);
+            }
+            let (ox, oy) = (-(ax as f32) * half.0 * sx, -(ay as f32) * half.1 * sy);
+            let pos = (anchor.0 - (ox * c - oy * s), anchor.1 - (ox * s + oy * c));
+            Xform {
+                pos,
+                scale: (sx, sy),
+                ..*xf
+            }
+        }
+    }
+}
+
 /// Cached layer thumbnail for the Layers panel.
 struct ThumbEntry {
     gen: u64,
@@ -160,7 +920,7 @@ struct ThumbEntry {
     size: Vec2,
 }
 
-pub struct CanvasForgeApp {
+pub struct DoodlApp {
     doc: Document,
     history: UndoStack,
     tool: Tool,
@@ -168,6 +928,13 @@ pub struct CanvasForgeApp {
     fg: [u8; 4],
     bg: [u8; 4],
     presets: Vec<BrushPreset>,
+    /// Imported presets: preset name -> source pack (file stem), for
+    /// folder grouping in the brush selector.
+    preset_sources: HashMap<String, String>,
+    /// Packs the user has collapsed in the brush selector.
+    collapsed_packs: HashSet<String>,
+    /// Per-preset stroke preview cache: preset name -> texture.
+    preset_previews: HashMap<String, TextureHandle>,
 
     zoom: f32,
     pan: Vec2,
@@ -189,6 +956,11 @@ pub struct CanvasForgeApp {
     active_stroke: Option<ActiveStroke>,
     shape_draft: Option<ShapeDraft>,
     shape_fill: bool,
+    /// Paint-bucket colour tolerance in percent (0 = exact match only).
+    fill_tolerance: f32,
+    /// Pointer position the hover outline last turned from, and that turn.
+    hover_last: Option<(f32, f32)>,
+    hover_angle: f32,
     select_draft: Option<((f32, f32), (f32, f32))>,
     /// Active Select-tool mode.
     select_shape: SelectionShape,
@@ -199,15 +971,24 @@ pub struct CanvasForgeApp {
     selection: Option<Selection>,
     /// Crop rect being defined/edited (canvas pixels).
     crop_rect: Option<IRect>,
+    /// Crop handle currently being dragged (canvas pixels).
+    crop_handle: Option<CropHandle>,
     /// Crop drag anchor (canvas coords).
     crop_anchor: Option<(f32, f32)>,
+    /// Crop rect as it was when the drag began. Each frame applies the total
+    /// pointer offset to this snapshot, so the edit does not compound.
+    crop_origin: Option<IRect>,
     clipboard: Option<Clipboard>,
     move_op: Option<MoveOp>,
+    xform_op: Option<XformOp>,
+    persp_op: Option<PerspOp>,
     active_preset: Option<String>,
     /// Imported brush tips (PNG stamps), persisted under the data dir.
     tips: Vec<BrushTip>,
     /// Layer thumbnail cache: layer id -> rendered thumb.
     thumbs: HashMap<Uuid, ThumbEntry>,
+    /// Layer mask thumbnail cache: layer id -> rendered greyscale mask.
+    mask_thumbs: HashMap<Uuid, ThumbEntry>,
     /// Active tip preview: (tip name, texture).
     tip_tex: Option<(String, TextureHandle)>,
     /// Stroke preview cache: (config signature, texture).
@@ -215,29 +996,101 @@ pub struct CanvasForgeApp {
     preview_tex: Option<TextureHandle>,
     /// Right-panel color picker model + cached picker textures.
     color_mode: ColorMode,
-    wheel_tex: Option<TextureHandle>,
-    sv_tex: Option<(u8, u32, TextureHandle)>,
+    /// Static hue ring shared by every picker model.
+    ring_tex: Option<TextureHandle>,
+    /// Pixel size the cached ring texture was generated for.
+    ring_size: u32,
+    /// Which part of the wheel a drag started in. Locked for the whole drag so
+    /// a pointer that wanders near the ring can't hijack an inner-square drag.
+    color_drag_zone: Option<ColorZone>,
+    /// Authoritative H/S/V for the wheel (h in degrees, s/v in 0..=1).
+    ///
+    /// Deriving this from `fg` every frame loses the hue whenever the colour is
+    /// grey/white/black (s or v = 0), and loses saturation at the white corner
+    /// of the square — the marker would snap to the left edge and the hue ring
+    /// would appear to do nothing. The wheel keeps its own state; external
+    /// colour changes call `sync_picker_from_fg`.
+    picker_hsv: (f32, f32, f32),
+    /// Most recent distinct colours the user settled on (newest first).
+    recent_colors: Vec<[u8; 3]>,
+    /// Document snapshot for a slider gesture in progress (blend/opacity in
+    /// the layer context menu): captured on the first frame the slider is
+    /// touched and turned into ONE undo entry when the button comes up.
+    pending_undo_doc: Option<(&'static str, crate::document::Document)>,
+    /// (model, hue bucket, picker size) -> cached picker texture.
+    sv_tex: Option<(u8, u32, u32, TextureHandle)>,
     cursor_canvas: Option<(f32, f32)>,
     last_pressure: Option<f32>,
     panning: bool,
     /// True while the pen's inverted (eraser) end is in contact.
     pen_eraser: bool,
+    /// Mirror painting mode. Strokes reflect across the axes below.
+    mirror: MirrorMode,
+    /// Canvas x of the vertical mirror axis; None = canvas centre.
+    mirror_x: Option<f32>,
+    /// Canvas y of the horizontal mirror axis; None = canvas centre.
+    mirror_y: Option<f32>,
+    /// Axis handle being dragged: true = vertical axis, false = horizontal.
+    mirror_grab: Option<bool>,
+    /// Paint-on-mask mode: brush/eraser strokes edit the active layer's mask
+    /// instead of its pixels. Turned off automatically when it stops applying.
+    mask_edit: bool,
+    /// View aids. Not saved with the document.
+    show_grid: bool,
+    /// Grid cell size in canvas px.
+    grid_size: u32,
+    show_rulers: bool,
+    /// Imported reference picture (display only, never saved or painted).
+    reference: Option<ReferenceImage>,
+    show_reference: bool,
+    /// Canvas-px offset from the reference's top-left while move-dragging it.
+    ref_grab: Option<(f32, f32)>,
     /// Latest pen tilt degrees, when the driver reports it.
     pen_tilt: Option<(f32, f32)>,
+    /// True when the latest sample carries real pen pressure. Mouse input
+    /// has none, so its strokes keep the configured size.
+    pen_has_pressure: bool,
+    /// Persisted app settings (theme, checkerboard, renderer, GPU).
+    settings: AppSettings,
+    /// Settings window open.
+    show_settings: bool,
+    /// Detected GPUs, probed lazily when Settings opens.
+    gpu_list: Vec<GpuInfo>,
+    gpu_list_loaded: bool,
+    /// Previous frame's pointer-down-on-canvas state (z-order aware press
+    /// edge for stroke start).
+    prev_canvas_down: bool,
+    /// Last frame a popup/menu was open; canvas input is blocked briefly
+    /// after it closes so the dismiss-click can't leak into a stroke.
+    popup_cooldown: Option<Instant>,
 
     current_path: Option<PathBuf>,
+    /// Discord Rich Presence worker handle.
+    discord: crate::discord::DiscordPresence,
+    /// Start of this editing session, shown as "elapsed" in Discord.
+    session_started_ms: i64,
     recent: Vec<String>,
     status: String,
     error: Option<String>,
     show_welcome: bool,
+    show_brush_library: bool,
     show_shortcuts: bool,
     show_about: bool,
+    show_licences: bool,
+    /// 0 = third-party notices, 1 = Doodl MIT, 2 = Doodl Apache-2.0.
+    licences_page: usize,
     show_new_doc: bool,
+    /// Index into `NEW_DOC_GROUPS` for the active preset tab.
+    new_doc_tab: usize,
     new_w: u32,
     new_h: u32,
     new_bg_white: bool,
+    /// Start-screen artwork, decoded once on first show.
+    welcome_art: Option<egui::TextureHandle>,
     confirm_pending: Option<String>,
     rename_target: Option<usize>,
+    /// Layer being dragged to a new position in the layers list.
+    layer_drag: Option<Uuid>,
     /// Set once the user confirms exit (with or without saving) so the
     /// close-request interceptor below stops re-cancelling the shutdown.
     exit_confirmed: bool,
@@ -247,17 +1100,20 @@ pub struct CanvasForgeApp {
     frame_count: u64,
 }
 
-impl CanvasForgeApp {
+impl DoodlApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::platform::ensure_dirs();
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let mut visuals = egui::Visuals::dark();
         visuals.selection.bg_fill = Color32::from_rgb(0, 150, 220);
         cc.egui_ctx.set_visuals(visuals);
+        // Labels are selectable by default, so a click on a brush row would
+        // highlight its text. Rows handle their own clicks instead.
+        cc.egui_ctx.global_style_mut(|s| s.interaction.selectable_labels = false);
 
         let doc = Document::new(1920, 1080).expect("default dims valid");
         let composite = doc.composite();
-        let display = composite_over_checker(&composite, doc.width, doc.height);
+        let display = composite_over_checker(&composite, doc.width, doc.height, CheckerStyle::Dark);
         let mut app = Self {
             doc,
             history: UndoStack::new(),
@@ -266,6 +1122,9 @@ impl CanvasForgeApp {
             fg: [20, 20, 20, 255],
             bg: [255, 255, 255, 255],
             presets: default_presets(),
+            preset_sources: HashMap::new(),
+            collapsed_packs: HashSet::new(),
+            preset_previews: HashMap::new(),
             zoom: 0.5,
             pan: Vec2::ZERO,
             fit_requested: true,
@@ -281,53 +1140,324 @@ impl CanvasForgeApp {
             active_stroke: None,
             shape_draft: None,
             shape_fill: false,
+            fill_tolerance: 5.0,
+            hover_last: None,
+            hover_angle: 0.0,
             select_draft: None,
             select_shape: SelectionShape::Rect,
             lasso_path: Vec::new(),
             poly_points: Vec::new(),
             selection: None,
             crop_rect: None,
+            crop_handle: None,
             crop_anchor: None,
+            crop_origin: None,
             clipboard: None,
             move_op: None,
+            xform_op: None,
+            persp_op: None,
             active_preset: None,
             tips: load_tips(),
             thumbs: HashMap::new(),
+            mask_thumbs: HashMap::new(),
             tip_tex: None,
             preview_sig: 0,
             preview_tex: None,
-            color_mode: ColorMode::Wheel,
-            wheel_tex: None,
+            color_mode: ColorMode::Square,
+            ring_tex: None,
+            ring_size: 0,
+            color_drag_zone: None,
+            picker_hsv: {
+                let (h, s, v) = rgb_to_hsv(20, 20, 20);
+                (h, s, v)
+            },
+            recent_colors: Vec::new(),
+            pending_undo_doc: None,
             sv_tex: None,
             cursor_canvas: None,
             last_pressure: None,
             panning: false,
             pen_eraser: false,
+            mirror: MirrorMode::Off,
+            mirror_x: None,
+            mirror_y: None,
+            mirror_grab: None,
+            mask_edit: false,
+            show_grid: false,
+            grid_size: 32,
+            show_rulers: false,
+            reference: None,
+            show_reference: false,
+            ref_grab: None,
             pen_tilt: None,
+            pen_has_pressure: false,
+            settings: load_settings(),
+            show_settings: false,
+            gpu_list: Vec::new(),
+            gpu_list_loaded: false,
+            prev_canvas_down: false,
+            popup_cooldown: None,
             current_path: None,
+            discord: crate::discord::DiscordPresence::start(),
+            session_started_ms: crate::discord::now_ms(),
             recent: load_recent(),
             status: "Ready. Draw with left mouse. Middle-drag to pan, wheel to zoom.".into(),
             error: None,
             show_welcome: true,
+            show_brush_library: false,
             show_shortcuts: false,
             show_about: false,
+            show_licences: false,
+            licences_page: 0,
             show_new_doc: false,
+            new_doc_tab: 0,
             new_w: 1920,
             new_h: 1080,
             new_bg_white: false,
+            welcome_art: None,
             confirm_pending: None,
             rename_target: None,
+            layer_drag: None,
             exit_confirmed: false,
             last_autosave: Instant::now(),
             autosave_interval: Duration::from_secs(60),
             frame_count: 0,
         };
         app.brush.color = app.fg;
+        // Imported brush presets (with their source pack) survive restarts.
+        let (imported, sources) = load_imported_presets();
+        app.presets.extend(imported);
+        app.preset_sources = sources;
+        // Large packs start collapsed: expanding every pack by default put
+        // hundreds of preview rows in the sidebar on launch, which made the
+        // panel crawl and buried the stock brushes under them.
+        app.collapsed_packs = app.preset_sources.values().cloned().collect();
+        app.apply_theme(&cc.egui_ctx);
         let rec = crate::platform::recovery_file();
         if rec.exists() {
             app.status = "Recovery snapshot found — File > Open Recovery to restore.".into();
         }
         app
+    }
+
+    /// Run panel content inside a child Ui pinned to the panel's current size.
+    ///
+    /// Without this, a long label or a fixed-size preview sets the content's
+    /// min_rect and the panel grows back to fit it — which is why the sidebars
+    /// refused to shrink past their widest child no matter what `min_size` said.
+    /// The child is clipped to the panel and the parent allocates nothing, so the
+    /// width the user dragged always wins.
+    fn clipped_panel_content(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+        let rect = ui.max_rect();
+        // Reserve the full panel size in the parent *without* letting any child
+        // enlarge it. Panels persist their rendered frame size, so if the parent
+        // reported only the children's size the sidebar would shrink itself to
+        // `min_size` and stay there.
+        ui.set_min_size(rect.size());
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(ui.clip_rect());
+        add(&mut child);
+    }
+
+    /// Grid lines and rulers over the canvas. `full` is the whole canvas
+    /// area, `view` the area left for the image once rulers are reserved.
+    /// Canvas position of the mirror axes (x, y); defaults to the canvas centre.
+    fn mirror_axis(&self) -> (f32, f32) {
+        let (w, h) = (self.doc.width as f32, self.doc.height as f32);
+        (
+            self.mirror_x.unwrap_or(w / 2.0).clamp(0.0, w),
+            self.mirror_y.unwrap_or(h / 2.0).clamp(0.0, h),
+        )
+    }
+
+    /// Screen position of the grip for one mirror axis: it sits just inside
+    /// the canvas edge, so painting along the axis itself is never grabbed.
+    fn mirror_grip(&self, img: egui::Rect, vertical: bool) -> egui::Pos2 {
+        let (ax, ay) = self.mirror_axis();
+        let (w, h) = (self.doc.width as f32, self.doc.height as f32);
+        if vertical {
+            egui::pos2(img.min.x + ax / w * img.width(), img.min.y + 12.0)
+        } else {
+            egui::pos2(img.min.x + 12.0, img.min.y + ay / h * img.height())
+        }
+    }
+
+    /// Drags a mirror axis by its grip. Returns true while the grip owns the
+    /// pointer, so no stroke starts under it.
+    fn drive_mirror_drag(
+        &mut self,
+        img: egui::Rect,
+        zoom: f32,
+        can_start: bool,
+        pressed: bool,
+        released: bool,
+        down: bool,
+        pointer: Option<egui::Pos2>,
+    ) -> bool {
+        if let Some(vertical) = self.mirror_grab {
+            if released || !down {
+                self.mirror_grab = None;
+            } else if let Some(p) = pointer {
+                let (cx, cy) = to_canvas(img, zoom, p);
+                let (w, h) = (self.doc.width as f32, self.doc.height as f32);
+                if vertical {
+                    self.mirror_x = Some(cx.clamp(0.0, w));
+                } else {
+                    self.mirror_y = Some(cy.clamp(0.0, h));
+                }
+            }
+            return true;
+        }
+        if !(pressed && can_start) || self.mirror == MirrorMode::Off {
+            return false;
+        }
+        let Some(p) = pointer else {
+            return false;
+        };
+        const GRIP_TOL: f32 = 9.0;
+        if matches!(self.mirror, MirrorMode::Vertical | MirrorMode::Both)
+            && self.mirror_grip(img, true).distance(p) <= GRIP_TOL
+        {
+            self.mirror_grab = Some(true);
+            return true;
+        }
+        if matches!(self.mirror, MirrorMode::Horizontal | MirrorMode::Both)
+            && self.mirror_grip(img, false).distance(p) <= GRIP_TOL
+        {
+            self.mirror_grab = Some(false);
+            return true;
+        }
+        false
+    }
+
+    fn paint_grid_and_rulers(
+        &self,
+        ui: &egui::Ui,
+        full: egui::Rect,
+        view: egui::Rect,
+        img: egui::Rect,
+        cursor: Option<egui::Pos2>,
+    ) {
+        let dark = self.settings.theme == Theme::Dark;
+        let clip = img.intersect(view);
+        if self.mirror != MirrorMode::Off && clip.is_positive() {
+            let axis = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 80, 80, 170));
+            let painter = ui.painter_at(clip);
+            let (ax, ay) = self.mirror_axis();
+            let sx = img.min.x + ax / self.doc.width as f32 * img.width();
+            let sy = img.min.y + ay / self.doc.height as f32 * img.height();
+            if matches!(self.mirror, MirrorMode::Vertical | MirrorMode::Both) {
+                painter.line_segment([egui::pos2(sx, clip.min.y), egui::pos2(sx, clip.max.y)], axis);
+                let g = self.mirror_grip(img, true);
+                painter.circle(g, 6.0, Color32::from_rgb(255, 80, 80), egui::Stroke::new(1.5, Color32::WHITE));
+            }
+            if matches!(self.mirror, MirrorMode::Horizontal | MirrorMode::Both) {
+                painter.line_segment([egui::pos2(clip.min.x, sy), egui::pos2(clip.max.x, sy)], axis);
+                let g = self.mirror_grip(img, false);
+                painter.circle(g, 6.0, Color32::from_rgb(255, 80, 80), egui::Stroke::new(1.5, Color32::WHITE));
+            }
+        }
+        if self.show_grid && clip.is_positive() {
+            let mut step = self.grid_size.max(1) as f32;
+            while step * self.zoom < 4.0 {
+                step *= 2.0;
+            }
+            let cell = step * self.zoom;
+            let stroke = egui::Stroke::new(
+                1.0,
+                if dark {
+                    Color32::from_white_alpha(60)
+                } else {
+                    Color32::from_black_alpha(60)
+                },
+            );
+            let painter = ui.painter_at(clip);
+            let i0 = ((clip.min.x - img.min.x) / cell).floor().max(0.0) as u32;
+            let i1 = (((clip.max.x - img.min.x) / cell).ceil() as u32)
+                .min((self.doc.width as f32 / step).ceil() as u32);
+            for i in i0..=i1 {
+                let x = img.min.x + i as f32 * cell;
+                painter.line_segment([egui::pos2(x, clip.min.y), egui::pos2(x, clip.max.y)], stroke);
+            }
+            let j0 = ((clip.min.y - img.min.y) / cell).floor().max(0.0) as u32;
+            let j1 = (((clip.max.y - img.min.y) / cell).ceil() as u32)
+                .min((self.doc.height as f32 / step).ceil() as u32);
+            for j in j0..=j1 {
+                let y = img.min.y + j as f32 * cell;
+                painter.line_segment([egui::pos2(clip.min.x, y), egui::pos2(clip.max.x, y)], stroke);
+            }
+        }
+        if !self.show_rulers {
+            return;
+        }
+        let top = egui::Rect::from_min_max(
+            egui::pos2(view.min.x, full.min.y),
+            egui::pos2(full.max.x, view.min.y),
+        );
+        let left = egui::Rect::from_min_max(
+            egui::pos2(full.min.x, view.min.y),
+            egui::pos2(view.min.x, full.max.y),
+        );
+        let (bg, fg) = if dark {
+            (Color32::from_gray(40), Color32::from_gray(180))
+        } else {
+            (Color32::from_gray(225), Color32::from_gray(60))
+        };
+        let marker = Color32::from_rgb(255, 80, 80);
+        let font = egui::FontId::proportional(9.0);
+        let step = ruler_step(self.zoom);
+        let cell = step as f32 * self.zoom;
+        let tp = ui.painter_at(top);
+        tp.rect_filled(top, 0.0, bg);
+        let i0 = ((top.min.x - img.min.x) / cell).floor().max(0.0) as u32;
+        let i1 = ((top.max.x - img.min.x) / cell).ceil().max(0.0) as u32;
+        for i in i0..=i1 {
+            let canvas_px = i * step;
+            if canvas_px > self.doc.width {
+                break;
+            }
+            let x = img.min.x + i as f32 * cell;
+            tp.line_segment([egui::pos2(x, top.max.y - 6.0), egui::pos2(x, top.max.y)], egui::Stroke::new(1.0, fg));
+            tp.text(
+                egui::pos2(x + 2.0, top.min.y + 1.0),
+                egui::Align2::LEFT_TOP,
+                canvas_px.to_string(),
+                font.clone(),
+                fg,
+            );
+        }
+        if let Some(p) = cursor {
+            tp.line_segment([egui::pos2(p.x, top.min.y), egui::pos2(p.x, top.max.y)], egui::Stroke::new(1.0, marker));
+        }
+        let lp = ui.painter_at(left);
+        lp.rect_filled(left, 0.0, bg);
+        let j0 = ((left.min.y - img.min.y) / cell).floor().max(0.0) as u32;
+        let j1 = ((left.max.y - img.min.y) / cell).ceil().max(0.0) as u32;
+        for j in j0..=j1 {
+            let canvas_px = j * step;
+            if canvas_px > self.doc.height {
+                break;
+            }
+            let y = img.min.y + j as f32 * cell;
+            lp.line_segment([egui::pos2(left.max.x - 6.0, y), egui::pos2(left.max.x, y)], egui::Stroke::new(1.0, fg));
+            lp.text(
+                egui::pos2(left.min.x + 1.0, y + 1.0),
+                egui::Align2::LEFT_TOP,
+                canvas_px.to_string(),
+                font.clone(),
+                fg,
+            );
+        }
+        if let Some(p) = cursor {
+            lp.line_segment([egui::pos2(left.min.x, p.y), egui::pos2(left.max.x, p.y)], egui::Stroke::new(1.0, marker));
+        }
+        // Corner where the two rulers meet.
+        ui.painter_at(full)
+            .rect_filled(egui::Rect::from_min_max(full.min, view.min), 0.0, bg);
     }
 
     fn image_rect(&self, available: egui::Rect) -> egui::Rect {
@@ -341,6 +1471,23 @@ impl CanvasForgeApp {
 
     fn screen_to_canvas(&self, img: egui::Rect, p: egui::Pos2) -> (f32, f32) {
         to_canvas(img, self.zoom, p)
+    }
+
+    /// Apply the theme's egui visuals.
+    fn apply_theme(&self, ctx: &egui::Context) {
+        match self.settings.theme {
+            Theme::Dark => ctx.set_visuals(egui::Visuals::dark()),
+            Theme::Light => ctx.set_visuals(egui::Visuals::light()),
+        }
+    }
+
+    /// Current canvas checker style from settings.
+    fn checker_style(&self) -> CheckerStyle {
+        match (self.settings.checkerboard, self.settings.theme) {
+            (false, _) => CheckerStyle::Off,
+            (true, Theme::Dark) => CheckerStyle::Dark,
+            (true, Theme::Light) => CheckerStyle::Light,
+        }
     }
 
     fn mark_composite_dirty(&mut self) {
@@ -367,7 +1514,12 @@ impl CanvasForgeApp {
             // Bake the transparency checkerboard into the *display* image so
             // it always covers the full canvas exactly (no tile caps, seams).
             // Sampling and export use the document composite (unaffected).
-            self.display = composite_over_checker(&comp, self.doc.width, self.doc.height);
+            self.display = composite_over_checker(
+                &comp,
+                self.doc.width,
+                self.doc.height,
+                self.checker_style(),
+            );
             let img = ColorImage::from_rgba_unmultiplied(
                 [self.doc.width as usize, self.doc.height as usize],
                 &self.display,
@@ -433,6 +1585,8 @@ impl CanvasForgeApp {
     }
 
     fn begin_stroke(&mut self, canvas: (f32, f32), pressure: f32) {
+        // Never drop an open stroke: committing it keeps its pixels in undo.
+        self.commit_active_stroke();
         if self.doc.layers.is_empty() {
             return;
         }
@@ -441,21 +1595,41 @@ impl CanvasForgeApp {
             return;
         }
         let idx = self.doc.active;
-        let before_full = self.doc.layers[idx].pixels.clone();
+        let mask_mode = self.mask_edit
+            && self.tool.brush_tool().is_some()
+            && self.doc.layers[idx].mask.is_some();
+        let (before_full, mask_before, mask_px) = if mask_mode {
+            let mask = self.doc.layers[idx].mask.clone().unwrap_or_default();
+            let px: Vec<u8> = mask.iter().flat_map(|&m| [m, m, m, 255]).collect();
+            (Vec::new(), mask, Some(px))
+        } else {
+            (self.doc.layers[idx].pixels.clone(), Vec::new(), None)
+        };
+        let cover = vec![0u8; self.doc.width as usize * self.doc.height as usize];
         self.active_stroke = Some(ActiveStroke {
             layer_idx: idx,
             before_full,
             bounds: None,
+            cover,
             last_canvas: canvas,
             last_pressure: pressure,
             smoothed: canvas,
             trail: vec![canvas],
             pen_erase: false,
+            arc: 0.0,
+            arc_pos: canvas,
+            ease_len: 0.0,
+            last_dab: None,
+            mask_before,
+            mask_px,
         });
         self.extend_stroke(canvas, pressure);
     }
 
     fn extend_stroke(&mut self, canvas: (f32, f32), pressure: f32) {
+        // Read these before `st` takes a mutable borrow of the stroke state.
+        let axis = self.mirror_axis();
+        let (w, h) = (self.doc.width, self.doc.height);
         let st = match &mut self.active_stroke {
             Some(s) => s,
             None => return,
@@ -464,7 +1638,18 @@ impl CanvasForgeApp {
             Some(t) => t,
             None => return,
         };
-        self.brush.color = if tool.is_eraser() || self.pen_eraser {
+        let erasing = tool.is_eraser() || self.pen_eraser;
+        self.brush.color = if st.mask_px.is_some() {
+            // Mask mode paints the colour's grey value; erasing paints white,
+            // which reveals.
+            if erasing {
+                [255, 255, 255, 255]
+            } else {
+                let [r, g, b, _] = self.fg;
+                let v = ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8;
+                [v, v, v, 255]
+            }
+        } else if erasing {
             [0, 0, 0, 255]
         } else {
             self.fg
@@ -473,7 +1658,11 @@ impl CanvasForgeApp {
         if self.pen_eraser {
             st.pen_erase = true;
         }
-        let cfg = self.brush.sanitized();
+        let mut cfg = self.brush.sanitized();
+        // Mouse input has no pressure, so it must not hit the pen size boost.
+        if !self.pen_has_pressure {
+            cfg.pressure_size = false;
+        }
         // Windowed-trail stabilizer: uniform at any brush size.
         st.trail.push(canvas);
         if st.trail.len() > 32 {
@@ -481,7 +1670,7 @@ impl CanvasForgeApp {
         }
         let sm = crate::brush::stabilize_trail(&st.trail, cfg.stabilizer);
         st.smoothed = sm;
-        let dabs = build_dabs(
+        let mut dabs = build_dabs(
             tool,
             &cfg,
             st.last_canvas.0,
@@ -491,29 +1680,30 @@ impl CanvasForgeApp {
             sm.1,
             pressure,
         );
-        let w = self.doc.width;
-        let h = self.doc.height;
-        let tip = self.brush.tip.clone();
-        let layer = &mut self.doc.layers[st.layer_idx];
-        let mut local: Option<IRect> = None;
-        for d in &dabs {
-            crate::brush::apply_dab(&mut layer.pixels, w, h, d, tip.as_ref());
-            let r = (d.size * 0.5).ceil() as i32 + 1;
-            let dr = IRect::new(
-                (d.x as i32) - r,
-                (d.y as i32) - r,
-                (2 * r) as u32,
-                (2 * r) as u32,
-            );
-            st.bounds = Some(match st.bounds {
-                Some(b) => b.union(&dr),
-                None => dr,
-            });
-            local = Some(match local {
-                Some(b) => b.union(&dr),
-                None => dr,
-            });
+        // Start ease: dabs grow and fade in over the first few px of travel.
+        st.ease_len = crate::brush::stroke_ease_len(cfg.size);
+        for d in &mut dabs {
+            st.arc += ((d.x - st.arc_pos.0).powi(2) + (d.y - st.arc_pos.1).powi(2)).sqrt();
+            st.arc_pos = (d.x, d.y);
+            let f = crate::brush::stroke_ease_factor(st.arc, st.ease_len);
+            d.size = (d.size * f).max(0.5);
+            d.opacity *= f;
+            st.last_dab = Some(*d);
         }
+        let mirrored = mirror_dabs(
+            &dabs,
+            self.mirror,
+            axis,
+            turning_tip_rot(self.brush.tip.as_ref()),
+        );
+        dabs.extend(mirrored);
+        // Borrowed, not cloned: the tip and selection mask can be large and
+        // this runs on every pointer event.
+        let tip = self.brush.tip.as_ref();
+        // A live selection clips the stroke to what is selected.
+        let clip = self.selection.as_ref();
+        let layer = &mut self.doc.layers[st.layer_idx];
+        let local = stamp_stroke(st, layer, w, h, &dabs, tip, clip);
         st.last_canvas = sm;
         st.last_pressure = pressure;
         let idx = st.layer_idx;
@@ -525,11 +1715,66 @@ impl CanvasForgeApp {
         }
     }
 
+    /// Commit an open brush stroke to history so its pixels are undoable.
+    fn commit_active_stroke(&mut self) {
+        if self.active_stroke.is_some() {
+            let label = self.brush_stroke_label();
+            self.end_stroke(label);
+        }
+    }
+
+    /// Undo label for the stroke in progress (pen-eraser strokes stay truthful).
+    fn brush_stroke_label(&self) -> &'static str {
+        if self.active_stroke.as_ref().map(|s| s.pen_erase).unwrap_or(false) {
+            return "Erase (pen)";
+        }
+        match self.tool {
+            Tool::Eraser => "Erase",
+            Tool::Pencil => "Pencil stroke",
+            _ => "Brush stroke",
+        }
+    }
+
     fn end_stroke(&mut self, label: &str) {
-        let st = match self.active_stroke.take() {
+        let mut st = match self.active_stroke.take() {
             Some(s) => s,
             None => return,
         };
+        // End taper: carry the stroke past lift, fading out along the heading.
+        if let (Some(last), Some(dir)) = (st.last_dab, stroke_heading(&st.trail)) {
+            let mut tail = crate::brush::stroke_tail_dabs(&last, dir, st.ease_len);
+            if !tail.is_empty() {
+                let (w, h) = (self.doc.width, self.doc.height);
+                let mirrored = mirror_dabs(
+                    &tail,
+                    self.mirror,
+                    self.mirror_axis(),
+                    turning_tip_rot(self.brush.tip.as_ref()),
+                );
+                tail.extend(mirrored);
+                let tip = self.brush.tip.as_ref();
+                let clip = self.selection.as_ref();
+                let layer = &mut self.doc.layers[st.layer_idx];
+                stamp_stroke(&mut st, layer, w, h, &tail, tip, clip);
+                self.mark_composite_dirty();
+            }
+        }
+        if st.mask_px.is_some() {
+            let mw = self.doc.width;
+            if let Some(c) = st.bounds.and_then(|b| b.clamp(mw, self.doc.height)) {
+                if !c.is_empty() {
+                    let before = crop_plane(&st.mask_before, mw, c);
+                    let after = self.doc.mask_rect(st.layer_idx, &c).unwrap_or_default();
+                    let layer_id = self.doc.layers[st.layer_idx].id;
+                    self.history.push_mask("Mask paint", layer_id, c, before, after);
+                    self.status = format!(
+                        "Mask paint — undo: {}",
+                        self.history.undo_label().unwrap_or("")
+                    );
+                }
+            }
+            return;
+        }
         let bounds = match st.bounds {
             Some(b) => b,
             None => return,
@@ -600,6 +1845,7 @@ impl CanvasForgeApp {
             .history
             .push_pixels(label.clone(), layer_id, clamped, before, after)
         {
+            self.mark_display_rect(clamped);
             self.status = format!(
                 "{} — undo: {}",
                 label,
@@ -645,7 +1891,46 @@ impl CanvasForgeApp {
             self.status = "Active layer is hidden — unhide it to paint.".into();
             return None;
         }
+        if self.doc.active_layer().is_group {
+            self.status = "Group selected — pick a layer inside it to paint.".into();
+            return None;
+        }
         Some(self.doc.active)
+    }
+
+    /// Runs one layer-structure edit as a single undo step and reports failures
+    /// in the status bar.
+    fn layer_edit(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document) -> crate::common::ForgeResult<()>,
+    ) {
+        self.commit_transform();
+        if let Err(e) = self.history.transact(label, &mut self.doc, f) {
+            self.status = e.to_string();
+        }
+        self.mark_composite_dirty();
+    }
+
+    /// Current selection as a canvas-sized mask (255 = inside), or None when
+    /// nothing is selected.
+    fn selection_mask(&self) -> Option<Vec<u8>> {
+        let sel = self.selection.as_ref()?;
+        let (cw, ch) = (self.doc.width as i32, self.doc.height as i32);
+        let b = sel.bounds;
+        let mut out = vec![0u8; (cw * ch) as usize];
+        for y in 0..b.h as i32 {
+            for x in 0..b.w as i32 {
+                let (cx, cy) = (b.x + x, b.y + y);
+                if cx < 0 || cy < 0 || cx >= cw || cy >= ch {
+                    continue;
+                }
+                let local = y as usize * b.w as usize + x as usize;
+                let v = sel.mask.as_ref().map_or(255, |m| m[local]);
+                out[(cy * cw + cx) as usize] = v;
+            }
+        }
+        Some(out)
     }
 
     // ---------------- shapes ----------------
@@ -763,6 +2048,7 @@ impl CanvasForgeApp {
     }
 
     fn apply_crop(&mut self) {
+        self.commit_transform();
         let Some(r) = self.crop_rect else {
             self.status = "Drag a crop rect on the canvas first.".into();
             return;
@@ -773,6 +2059,7 @@ impl CanvasForgeApp {
                 self.mark_composite_dirty();
                 self.crop_rect = None;
                 self.crop_anchor = None;
+                self.crop_origin = None;
                 self.pan = Vec2::ZERO;
                 self.fit_requested = true;
                 self.selection = None;
@@ -785,6 +2072,7 @@ impl CanvasForgeApp {
     // ---------------- selection & clipboard ----------------
 
     fn delete_selection(&mut self) {
+        self.commit_transform();
         let Some(sel) = self.selection.clone() else {
             return;
         };
@@ -818,6 +2106,7 @@ impl CanvasForgeApp {
     }
 
     fn copy_selection(&mut self, cut: bool) {
+        self.commit_transform();
         let Some(sel) = self.selection.clone() else {
             self.status = "Nothing selected.".into();
             return;
@@ -837,6 +2126,7 @@ impl CanvasForgeApp {
     }
 
     fn paste_clipboard(&mut self) {
+        self.commit_transform();
         let Some(cb) = self.clipboard.clone() else {
             self.status = "Clipboard is empty.".into();
             return;
@@ -947,48 +2237,83 @@ impl CanvasForgeApp {
         }
     }
 
-    fn delete_tip(&mut self, name: &str) {
-        self.tips.retain(|t| t.name != name);
-        // Remove persisted source files with the same stem.
-        let dir = crate::platform::tips_dir();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.filter_map(|e| e.ok()) {
-                let p = e.path();
-                if p.file_stem()
-                    .map(|s| s.to_string_lossy() == name)
-                    .unwrap_or(false)
-                {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
-        if self.brush.tip.as_ref().map(|t| t.name.as_str()) == Some(name) {
-            self.brush.tip = None;
-        }
-        self.tip_tex = None;
-        self.status = format!("Tip '{name}' deleted.");
-    }
-
     fn import_brush_bundle(&mut self) {
         let Some(path) = crate::platform::pick_brush_bundle() else {
             return;
         };
-        match crate::formats::load_brush_bundle(&path) {
-            Ok(b) => {
-                self.tool = match b.preset.tool {
-                    BrushTool::Brush => Tool::Brush,
-                    BrushTool::Pencil => Tool::Pencil,
-                    BrushTool::Eraser => Tool::Eraser,
+        match crate::formats::import_brush_file(&path) {
+            Ok(r) => {
+                // First brush becomes the active brush; the whole pack
+                // joins the preset list under its source folder.
+                if let Some(first) = r.presets.first() {
+                    self.tool = match first.tool {
+                        BrushTool::Brush => Tool::Brush,
+                        BrushTool::Pencil => Tool::Pencil,
+                        BrushTool::Eraser => Tool::Eraser,
+                    };
+                    let name = first.name.clone();
+                    self.brush = first.config.clone();
+                    self.brush.color = self.fg;
+                    self.active_preset = Some(name);
+                    self.tip_tex = None;
+                }
+                let source = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Imported".into());
+                let mut added = 0usize;
+                for preset in &r.presets {
+                    let dupe = self
+                        .preset_sources
+                        .get(&preset.name)
+                        .map(|s| s == &source)
+                        .unwrap_or(false);
+                    if !dupe {
+                        self.preset_sources.insert(preset.name.clone(), source.clone());
+                        self.presets.push(preset.clone());
+                        added += 1;
+                    }
+                }
+                for preset in &r.presets {
+                    if let Some(tip) = &preset.config.tip {
+                        if !self.tips.iter().any(|t| t.name == tip.name) {
+                            self.tips.push(tip.clone());
+                        }
+                    }
+                }
+                save_imported_presets(self);
+                self.status = if added > 0 {
+                    format!("{} (+{added} brush(es) in folder '{source}')", r.report)
+                } else {
+                    r.report
                 };
-                let name = b.preset.name.clone();
-                self.brush = b.preset.config.clone();
-                self.brush.color = self.fg;
-                self.active_preset = Some(name);
-                self.tip_tex = None;
-                self.status = b.report;
             }
             Err(e) => self.error = Some(e.to_string()),
         }
+    }
+
+    fn delete_imported_preset(&mut self, name: &str) {
+        self.presets.retain(|p| p.name != name);
+        self.preset_sources.remove(name);
+        if self.active_preset.as_deref() == Some(name) {
+            self.active_preset = None;
+        }
+        save_imported_presets(self);
+        self.status = format!("Preset '{name}' removed.");
+    }
+
+    fn delete_imported_pack(&mut self, source: &str) {
+        self.presets
+            .retain(|p| self.preset_sources.get(&p.name).map(String::as_str) != Some(source));
+        self.preset_sources.retain(|_, s| s != source);
+        if let Some(active) = &self.active_preset {
+            if !self.presets.iter().any(|p| &p.name == active) {
+                self.active_preset = None;
+            }
+        }
+        self.collapsed_packs.remove(source);
+        save_imported_presets(self);
+        self.status = format!("Pack '{source}' removed.");
     }
 
     fn export_brush_bundle(&mut self) {
@@ -996,7 +2321,7 @@ impl CanvasForgeApp {
             return;
         };
         if path.extension().is_none() {
-            path.set_extension("cfbrush");
+            path.set_extension("dbrush");
         }
         let tool = self.tool.brush_tool().unwrap_or(BrushTool::Brush);
         let name = path
@@ -1033,7 +2358,7 @@ impl CanvasForgeApp {
             // Cut the (possibly masked) selection now; drag shows it floating.
             clear_masked(&mut self.doc.layers[idx].pixels, self.doc.width, &origin);
             self.doc.touch_layer(idx);
-            self.mark_display_rect(origin.bounds);
+            self.mark_composite_dirty();
             self.move_op = Some(MoveOp {
                 layer_idx: idx,
                 before_full,
@@ -1075,7 +2400,9 @@ impl CanvasForgeApp {
         let dy = dy.round() as i32;
         let w = self.doc.width;
         let h = self.doc.height;
-        // Restore then re-apply at the new offset (single memcpy + blit).
+        // Restore then re-apply at the new offset. A full display refresh is
+        // used while dragging: the partial-rect path could leave stale
+        // pixels behind and read as "clones".
         let before = self.move_op.as_ref().unwrap().before_full.clone();
         let layer = &mut self.doc.layers[idx];
         layer.pixels.copy_from_slice(&before);
@@ -1113,13 +2440,8 @@ impl CanvasForgeApp {
             }
         }
         self.doc.touch_layer(idx);
-        match &origin {
-            Some(o) => {
-                let moved = IRect::new(o.bounds.x + dx, o.bounds.y + dy, o.bounds.w, o.bounds.h);
-                self.mark_display_rect(o.bounds.union(&moved));
-            }
-            None => self.mark_composite_dirty(),
-        }
+        // Whole-layer refresh while dragging: correct beats fast here.
+        self.mark_composite_dirty();
     }
 
     fn end_move(&mut self) {
@@ -1177,6 +2499,467 @@ impl CanvasForgeApp {
         }
     }
 
+    /// Opens the transform box on the current selection. Called automatically
+    /// by [`Self::auto_open_transform`], so it stays silent.
+    fn begin_transform(&mut self) {
+        let Some(sel) = self.selection.clone() else {
+            return;
+        };
+        let idx = self.doc.active;
+        if idx >= self.doc.layers.len() {
+            return;
+        }
+        self.commit_active_stroke();
+        let w = self.doc.width;
+        let src = sel.extract(&self.doc.layers[idx].pixels, w);
+        let before_full = self.doc.layers[idx].pixels.clone();
+        let b = sel.bounds;
+        let half = (b.w as f32 / 2.0, b.h as f32 / 2.0);
+        let centre = (b.x as f32 + half.0, b.y as f32 + half.1);
+        let start = Xform {
+            src_centre: centre,
+            pos: centre,
+            scale: (1.0, 1.0),
+            rot: 0.0,
+        };
+        // The origin leaves the document now and stays out until commit, so
+        // dragging never has to rewrite the layer.
+        clear_masked(&mut self.doc.layers[idx].pixels, w, &sel);
+        self.doc.touch_layer(idx);
+        self.mark_display_rect(b);
+        self.xform_op = Some(XformOp {
+            layer_idx: idx,
+            tool: self.tool,
+            before_full,
+            origin: sel,
+            src,
+            half,
+            start,
+            xf: start,
+            drag: None,
+            drawn: b,
+            tex: None,
+            gpu: b.w <= XFORM_GPU_MAX_SIDE && b.h <= XFORM_GPU_MAX_SIDE,
+        });
+    }
+
+    /// Opens the box whenever a rectangle selection exists and nothing else is
+    /// mid-gesture. Skipped on the press frame so a new selection drag is not
+    /// stolen by a box opened over the old one.
+    fn auto_open_transform(&mut self, ctx: &egui::Context) {
+        if self.xform_op.is_some()
+            || self.persp_op.is_some()
+            || self.tool != Tool::RectSelect
+            || self.selection.is_none()
+            || self.select_draft.is_some()
+            || !self.lasso_path.is_empty()
+            || !self.poly_points.is_empty()
+            || self.shape_draft.is_some()
+            || self.move_op.is_some()
+            || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
+        {
+            return;
+        }
+        if self.doc.layers.get(self.doc.active).is_some_and(|l| l.visible) {
+            self.begin_transform();
+        }
+    }
+
+    /// Writes the transform into the layer: restore the previously drawn rect
+    /// from `before_full`, clear the origin, then resample at the new placement.
+    fn write_transform(&mut self) {
+        let (w, h) = (self.doc.width, self.doc.height);
+        let Some(op) = self.xform_op.as_mut() else {
+            return;
+        };
+        let idx = op.layer_idx;
+        let prev = op.drawn;
+        let next = op.origin.bounds.union(&xform_aabb(&op.xf, op.origin.bounds));
+        let layer = &mut self.doc.layers[idx];
+        restore_rect(&mut layer.pixels, &op.before_full, w, h, prev);
+        clear_masked(&mut layer.pixels, w, &op.origin);
+        composite_transformed(&mut layer.pixels, w, h, &op.src, op.origin.bounds, &op.xf);
+        op.drawn = next;
+        self.doc.touch_layer(idx);
+        self.mark_display_rect(prev.union(&next));
+    }
+
+
+    /// Applies the open transform as one undo step and moves the selection to match.
+    fn commit_transform(&mut self) {
+        self.commit_perspective();
+        let Some(op) = self.xform_op.as_ref() else {
+            return;
+        };
+        if op.layer_idx >= self.doc.layers.len() {
+            self.xform_op = None;
+            return;
+        }
+        let moved = op.xf != op.start;
+        if moved {
+            self.write_transform();
+        }
+        let Some(op) = self.xform_op.take() else {
+            return;
+        };
+        if !moved {
+            self.restore_transform_layer(&op);
+            return;
+        }
+        let union = op.origin.bounds.union(&xform_aabb(&op.xf, op.origin.bounds));
+        self.push_rect_history(op.layer_idx, union, &op.before_full, "Transform".into());
+        match transformed_selection(&op.origin, &op.xf, self.doc.width, self.doc.height) {
+            Some(s) => {
+                self.selection = Some(s);
+                self.status = format!(
+                    "Transformed — undo: {}",
+                    self.history.undo_label().unwrap_or("")
+                );
+            }
+            None => {
+                self.selection = None;
+                self.status = "Transformed off-canvas — selection dropped.".into();
+            }
+        }
+    }
+
+    fn cancel_transform(&mut self) {
+        if let Some(op) = self.xform_op.take() {
+            if op.layer_idx < self.doc.layers.len() {
+                self.restore_transform_layer(&op);
+            }
+            self.status = "Transform cancelled.".into();
+        }
+    }
+
+    fn restore_transform_layer(&mut self, op: &XformOp) {
+        let (w, h) = (self.doc.width, self.doc.height);
+        restore_rect(
+            &mut self.doc.layers[op.layer_idx].pixels,
+            &op.before_full,
+            w,
+            h,
+            op.drawn,
+        );
+        self.doc.touch_layer(op.layer_idx);
+        self.mark_display_rect(op.drawn);
+    }
+
+    /// Per-frame transform input. `press` is the canvas-space press point,
+    /// `cur` the cursor, `zoom` converts the pixel tolerances to canvas units.
+    /// Returns true when a press grabbed the box; a press outside commits the
+    /// transform and returns false so the active tool still receives it.
+    fn drive_transform(
+        &mut self,
+        press: Option<(f32, f32)>,
+        cur: Option<(f32, f32)>,
+        released: bool,
+        primary_down: bool,
+        shift: bool,
+        zoom: f32,
+    ) -> bool {
+        let Some(op) = self.xform_op.as_ref() else {
+            return false;
+        };
+        if op.layer_idx >= self.doc.layers.len() {
+            self.xform_op = None;
+            return false;
+        }
+        if op.tool != self.tool || op.layer_idx != self.doc.active {
+            self.commit_transform();
+            return false;
+        }
+        let mut grabbed = false;
+        if let Some(p) = press {
+            let tol = XFORM_TOL_PX / zoom;
+            let gap = XFORM_ROT_GAP_PX / zoom;
+            let grab = xform_grab_at(&op.xf, op.half, p, tol, gap);
+            match grab {
+                Some(g) => {
+                    let drag = xform_start_drag(&op.xf, op.half, g, p);
+                    if let Some(op) = self.xform_op.as_mut() {
+                        op.drag = Some(drag);
+                    }
+                    grabbed = true;
+                }
+                None => {
+                    self.commit_transform();
+                    return false;
+                }
+            }
+        }
+
+        if released {
+            if let Some(op) = self.xform_op.as_mut() {
+                op.drag = None;
+            }
+        }
+        let Some(op) = self.xform_op.as_mut() else {
+            return false;
+        };
+        if let (true, Some(drag), Some(c)) = (primary_down, op.drag, cur) {
+            let new = xform_drag_to(&op.xf, drag, op.half, c, shift);
+            if new != op.xf {
+                op.xf = new;
+                if !op.gpu {
+                    self.write_transform();
+                }
+            }
+        }
+        grabbed
+    }
+
+    /// Opens the free-distort box on the active selection, or on the whole layer
+    /// when nothing is selected. Commits any open transform first.
+    fn begin_perspective(&mut self) {
+        self.commit_transform();
+        self.commit_active_stroke();
+        let idx = self.doc.active;
+        if idx >= self.doc.layers.len() {
+            return;
+        }
+        if !self.doc.layers[idx].visible {
+            self.status = "Unhide the layer before distorting it.".into();
+            return;
+        }
+        let w = self.doc.width;
+        let origin = match self.selection.clone() {
+            Some(s) => s,
+            None => Selection::rect(IRect::new(0, 0, self.doc.width, self.doc.height)),
+        };
+        let b = origin.bounds;
+        if b.is_empty() {
+            return;
+        }
+        let src = origin.extract(&self.doc.layers[idx].pixels, w);
+        let before_full = self.doc.layers[idx].pixels.clone();
+        let start = persp_bounds_corners(b);
+        clear_masked(&mut self.doc.layers[idx].pixels, w, &origin);
+        self.doc.touch_layer(idx);
+        self.mark_display_rect(b);
+        self.persp_op = Some(PerspOp {
+            layer_idx: idx,
+            tool: self.tool,
+            before_full,
+            origin,
+            src,
+            start,
+            corners: start,
+            drag: None,
+            drawn: b,
+            tex: None,
+            gpu: b.w <= XFORM_GPU_MAX_SIDE && b.h <= XFORM_GPU_MAX_SIDE,
+        });
+        self.status =
+            "Drag a corner to distort, drag inside to move, Enter to apply, Esc to cancel."
+                .into();
+    }
+
+    /// Rebuilds the layer from `before_full` with the distorted selection
+    /// content composited in. Returns the touched rect and the coverage mask
+    /// (bounds-sized of that rect). An empty mask means nothing landed on canvas.
+    fn persp_write(&mut self) -> (IRect, Vec<u8>) {
+        let (w, h) = (self.doc.width, self.doc.height);
+        let Some(op) = self.persp_op.as_mut() else {
+            return (IRect::new(0, 0, 0, 0), Vec::new());
+        };
+        let idx = op.layer_idx;
+        let prev = op.drawn;
+        let b = op.origin.bounds;
+        let (bx, by) = (b.x, b.y);
+        let layer = &mut self.doc.layers[idx];
+        restore_rect(&mut layer.pixels, &op.before_full, w, h, prev);
+        let warped = match perspective::src_to_quad(b.w, b.h, &op.corners) {
+            Some(m) => {
+                clear_masked(&mut layer.pixels, w, &op.origin);
+                let origin = &op.origin;
+                perspective::warp(
+                    &mut layer.pixels,
+                    w,
+                    h,
+                    &op.src,
+                    b.w as i32,
+                    b.h as i32,
+                    &m,
+                    |px, py| origin.covers(bx + px, by + py),
+                )
+            }
+            None => None,
+        };
+        let (area, cov) = warped.unwrap_or((b, Vec::new()));
+        let drawn = b.union(&area);
+        op.drawn = drawn;
+        self.doc.touch_layer(idx);
+        self.mark_display_rect(prev.union(&drawn));
+        (area, cov)
+    }
+
+    fn restore_persp_layer(&mut self, op: &PerspOp) {
+        let (w, h) = (self.doc.width, self.doc.height);
+        restore_rect(
+            &mut self.doc.layers[op.layer_idx].pixels,
+            &op.before_full,
+            w,
+            h,
+            op.drawn,
+        );
+        self.doc.touch_layer(op.layer_idx);
+        self.mark_display_rect(op.drawn);
+    }
+
+    /// Applies the open perspective as one undo step. The distorted area stays
+    /// selected, with its mask and outline mapped through the same warp.
+    fn commit_perspective(&mut self) {
+        let Some(op) = self.persp_op.as_ref() else {
+            return;
+        };
+        if op.layer_idx >= self.doc.layers.len() {
+            self.persp_op = None;
+            return;
+        }
+        if op.corners == op.start {
+            if let Some(op) = self.persp_op.take() {
+                self.restore_persp_layer(&op);
+            }
+            return;
+        }
+        let (area, cov) = self.persp_write();
+        let Some(op) = self.persp_op.take() else {
+            return;
+        };
+        let union = op.origin.bounds.union(&area);
+        self.push_rect_history(op.layer_idx, union, &op.before_full, "Perspective".into());
+
+        let b = op.origin.bounds;
+        let mapped = perspective::src_to_quad(b.w, b.h, &op.corners);
+        let local: Vec<(f32, f32)> = op
+            .origin
+            .outline
+            .iter()
+            .map(|&(x, y)| (x - b.x as f32, y - b.y as f32))
+            .collect();
+        let outline = match mapped {
+            Some(m) => perspective::map_points(&m, &local),
+            None => Vec::new(),
+        };
+        let landed = cov.iter().any(|&c| c > 0);
+        if landed {
+            let next = Selection {
+                shape: op.origin.shape,
+                bounds: area,
+                mask: Some(cov),
+                outline,
+            };
+            self.selection = next.clamp_to_canvas(self.doc.width, self.doc.height);
+        } else {
+            self.selection = None;
+        }
+        self.status = if self.selection.is_some() {
+            format!(
+                "Distorted — undo: {}",
+                self.history.undo_label().unwrap_or("")
+            )
+        } else {
+            "Distorted off-canvas — selection dropped.".into()
+        };
+    }
+
+    fn cancel_perspective(&mut self) {
+        if let Some(op) = self.persp_op.take() {
+            if op.layer_idx < self.doc.layers.len() {
+                self.restore_persp_layer(&op);
+            }
+            self.status = "Distort cancelled.".into();
+        }
+    }
+
+    /// Per-frame distort input; same contract as [`Self::drive_transform`]. A
+    /// corner drag that would make the quad non-convex is ignored until the
+    /// cursor moves back into a valid position.
+    fn drive_perspective(
+        &mut self,
+        press: Option<(f32, f32)>,
+        cur: Option<(f32, f32)>,
+        released: bool,
+        primary_down: bool,
+        zoom: f32,
+    ) -> bool {
+        let Some(op) = self.persp_op.as_ref() else {
+            return false;
+        };
+        if op.layer_idx >= self.doc.layers.len() {
+            self.persp_op = None;
+            return false;
+        }
+        if op.tool != self.tool || op.layer_idx != self.doc.active {
+            self.commit_perspective();
+            return false;
+        }
+        let mut grabbed = false;
+        if let Some(p) = press {
+            let tol = XFORM_TOL_PX / zoom;
+            let near = op
+                .corners
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, ((c.0 - p.0).powi(2) + (c.1 - p.1).powi(2)).sqrt()))
+                .filter(|&(_, d)| d <= tol)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i);
+            let grab = if let Some(i) = near {
+                Some(PerspDrag::Corner(i))
+            } else if perspective::quad_contains(&op.corners, p.0, p.1) {
+                Some(PerspDrag::Body { last: p })
+            } else {
+                None
+            };
+            match grab {
+                Some(d) => {
+                    if let Some(op) = self.persp_op.as_mut() {
+                        op.drag = Some(d);
+                    }
+                    grabbed = true;
+                }
+                None => {
+                    self.commit_perspective();
+                    return false;
+                }
+            }
+        }
+
+        if released {
+            if let Some(op) = self.persp_op.as_mut() {
+                op.drag = None;
+            }
+        }
+        let Some(op) = self.persp_op.as_mut() else {
+            return false;
+        };
+        if let (true, Some(drag), Some(c)) = (primary_down, op.drag, cur) {
+            let mut next = op.corners;
+            let mut new_drag = drag;
+            match drag {
+                PerspDrag::Corner(i) => next[i] = c,
+                PerspDrag::Body { last } => {
+                    let (dx, dy) = (c.0 - last.0, c.1 - last.1);
+                    for q in next.iter_mut() {
+                        q.0 += dx;
+                        q.1 += dy;
+                    }
+                    new_drag = PerspDrag::Body { last: c };
+                }
+            }
+            if next != op.corners && perspective::quad_is_valid(&next) {
+                op.corners = next;
+                op.drag = Some(new_drag);
+                if !op.gpu {
+                    self.persp_write();
+                }
+            }
+        }
+        grabbed
+    }
+
     fn do_new_document(&mut self, ctx: &egui::Context) {
         let w = self.new_w.clamp(1, 16384);
         let h = self.new_h.clamp(1, 16384);
@@ -1186,6 +2969,8 @@ impl CanvasForgeApp {
             Document::new(w, h).unwrap()
         };
         self.doc = doc;
+        self.xform_op = None;
+        self.persp_op = None;
         self.history.clear();
         self.texture = None;
         self.display_dirty = true;
@@ -1199,12 +2984,12 @@ impl CanvasForgeApp {
     }
 
     fn do_save(&mut self) -> Result<(), ForgeError> {
+        self.commit_transform();
         let path = match &self.current_path {
             Some(p) => p.clone(),
             None => match crate::platform::pick_save_project() {
                 Some(p) => {
-                    let p = ensure_ext(p, "cfp");
-                    self.current_path = Some(p.clone());
+                    let p = ensure_ext(p, "doodl");
                     p
                 }
                 None => return Err(ForgeError::Cancelled),
@@ -1218,10 +3003,10 @@ impl CanvasForgeApp {
     }
 
     fn do_save_as(&mut self) -> Result<(), ForgeError> {
+        self.commit_transform();
         match crate::platform::pick_save_project() {
             Some(p) => {
-                let p = ensure_ext(p, "cfp");
-                crate::formats::save_native(&self.doc, &p)?;
+                let p = ensure_ext(p, "doodl");
                 self.current_path = Some(p.clone());
                 self.doc.mark_saved();
                 self.push_recent(p.to_string_lossy().to_string());
@@ -1245,16 +3030,19 @@ impl CanvasForgeApp {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        let doc = if ext == "cfp" {
+        let is_project = matches!(ext.as_str(), "doodl" | "cfp");
+        let doc = if is_project {
             crate::formats::load_native(p)?
         } else {
             crate::formats::import_image(p)?
         };
         self.doc = doc;
+        self.xform_op = None;
+        self.persp_op = None;
         self.history.clear();
         self.texture = None;
         self.display_dirty = true;
-        self.current_path = if ext == "cfp" {
+        self.current_path = if is_project {
             Some(p.to_path_buf())
         } else {
             None
@@ -1286,7 +3074,24 @@ impl CanvasForgeApp {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        match crate::formats::save_native(&self.doc, &path) {
+        // While a transform or distort is open its origin is cleared in the
+        // document, so the snapshot uses the layer as it was before the edit.
+        let snapshot;
+        let pending = match (&self.xform_op, &self.persp_op) {
+            (Some(op), _) => Some((op.layer_idx, &op.before_full)),
+            (None, Some(op)) => Some((op.layer_idx, &op.before_full)),
+            _ => None,
+        };
+        let doc = match pending {
+            Some((idx, before)) if idx < self.doc.layers.len() => {
+                let mut d = self.doc.clone();
+                d.layers[idx].pixels = before.clone();
+                snapshot = d;
+                &snapshot
+            }
+            _ => &self.doc,
+        };
+        match crate::formats::save_native(doc, &path) {
             Ok(()) => {
                 self.status = format!("Autosaved recovery snapshot ({}).", path.display());
             }
@@ -1297,6 +3102,8 @@ impl CanvasForgeApp {
     }
 
     fn undo(&mut self) {
+        self.commit_transform();
+        self.commit_active_stroke();
         match self.history.undo(&mut self.doc) {
             Ok(label) => {
                 self.texture = None;
@@ -1308,6 +3115,8 @@ impl CanvasForgeApp {
     }
 
     fn redo(&mut self) {
+        self.commit_transform();
+        self.commit_active_stroke();
         match self.history.redo(&mut self.doc) {
             Ok(label) => {
                 self.texture = None;
@@ -1359,13 +3168,23 @@ fn bake_patch(raw: &[u8], rect: &IRect) -> Vec<u8> {
 
 /// Blend a straight-alpha composite over a dark checkerboard for display.
 /// Output is opaque and exactly canvas-sized.
-pub(crate) fn composite_over_checker(comp: &[u8], w: u32, h: u32) -> Vec<u8> {
+pub(crate) fn composite_over_checker(
+    comp: &[u8],
+    w: u32,
+    h: u32,
+    style: CheckerStyle,
+) -> Vec<u8> {
     let mut out = vec![255u8; w as usize * h as usize * 4];
+    let (lo, hi) = match style {
+        CheckerStyle::Off => (24, 24),
+        CheckerStyle::Dark => (40, 52),
+        CheckerStyle::Light => (206, 232),
+    };
     for y in 0..h {
         for x in 0..w {
             let i = (y as usize * w as usize + x as usize) * 4;
             let check = ((x / CHECKER_CELL + y / CHECKER_CELL) % 2 == 1) as u8;
-            let bg = 40 + check * 12;
+            let bg = if check == 1 { hi } else { lo };
             let a = comp[i + 3] as f32 / 255.0;
             out[i] = (comp[i] as f32 * a + bg as f32 * (1.0 - a)).round() as u8;
             out[i + 1] = (comp[i + 1] as f32 * a + bg as f32 * (1.0 - a)).round() as u8;
@@ -1379,6 +3198,19 @@ pub(crate) fn composite_over_checker(comp: &[u8], w: u32, h: u32) -> Vec<u8> {
 /// Screen (physical UI points) → canvas pixels for a given image rect + zoom.
 fn to_canvas(img: egui::Rect, zoom: f32, p: egui::Pos2) -> (f32, f32) {
     ((p.x - img.min.x) / zoom, (p.y - img.min.y) / zoom)
+}
+
+/// Copies the canvas rows of `rect` (clamped) from `src` into `dst`.
+fn restore_rect(dst: &mut [u8], src: &[u8], canvas_w: u32, canvas_h: u32, rect: IRect) {
+    let Some(c) = rect.clamp(canvas_w, canvas_h) else {
+        return;
+    };
+    let stride = canvas_w as usize * 4;
+    let row_bytes = c.w as usize * 4;
+    for ry in 0..c.h as usize {
+        let start = (c.y as usize + ry) * stride + c.x as usize * 4;
+        dst[start..start + row_bytes].copy_from_slice(&src[start..start + row_bytes]);
+    }
 }
 
 /// Clear a (possibly masked) selection in place.
@@ -1528,28 +3360,126 @@ fn dashed_polyline(
     }
 }
 
-/// 40px SVG tool button. Returns true when clicked.
-fn icon_tool_button(ui: &mut egui::Ui, tool: Tool, selected: bool) -> bool {
-    let size = Vec2::splat(40.0);
+/// SVG tool button (up to 40px; shrinks with the rail). Returns true when clicked.
+fn icon_tool_button(ui: &mut egui::Ui, tool: Tool, selected: bool, size: f32) -> bool {
+    let size = Vec2::splat(size.clamp(24.0, 40.0));
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let resp = resp.on_hover_text(format!("{} — click to select", tool.name()));
     let painter = ui.painter_at(rect);
     if selected {
-        painter.rect_filled(rect, 8.0, Color32::from_rgb(0, 140, 210));
+        painter.rect_filled(rect, size.x * 0.2, Color32::from_rgb(0, 140, 210));
     } else if resp.hovered() {
-        painter.rect_filled(rect, 8.0, Color32::from_gray(52));
+        painter.rect_filled(rect, size.x * 0.2, Color32::from_gray(52));
     }
     let tint = if selected || resp.hovered() {
         Color32::WHITE
     } else {
         Color32::from_gray(175)
     };
-    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(22.0));
+    let icon_px = (size.x * 0.55).clamp(14.0, 22.0);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_px));
     egui::Image::new(tool.icon())
-        .fit_to_exact_size(Vec2::splat(22.0))
+        .fit_to_exact_size(Vec2::splat(icon_px))
         .tint(tint)
         .paint_at(ui, icon_rect);
     resp.clicked()
+}
+
+/// Layer visibility glyph: open eye when shown, struck-through eye when hidden.
+fn eye_icon(visible: bool) -> egui::ImageSource<'static> {
+    if visible {
+        egui::include_image!("../assets/icons/eye.svg")
+    } else {
+        egui::include_image!("../assets/icons/eye-off.svg")
+    }
+}
+
+/// Compact square icon button (hover highlight, tooltip). Returns the response.
+fn icon_button(
+    ui: &mut egui::Ui,
+    src: egui::ImageSource<'static>,
+    tint: Color32,
+    tip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+    let resp = resp.on_hover_text(tip);
+    if resp.hovered() {
+        ui.painter_at(rect)
+            .rect_filled(rect, 5.0, Color32::from_gray(52));
+    }
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+    egui::Image::new(src)
+        .fit_to_exact_size(Vec2::splat(15.0))
+        .tint(if resp.hovered() {
+            Color32::WHITE
+        } else {
+            tint
+        })
+        .paint_at(ui, icon_rect);
+    resp
+}
+
+/// Icon button with an explicit hit size and a square plate, for control bars
+/// where the small 22 px `icon_button` reads as decoration. The plate lightens
+/// on hover and darkens while pressed, so it behaves like a real button.
+fn icon_button_sized(
+    ui: &mut egui::Ui,
+    src: egui::ImageSource<'static>,
+    tint: Color32,
+    size: f32,
+    tip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    let resp = resp.on_hover_text(tip);
+    let fill = if resp.is_pointer_button_down_on() {
+        Color32::from_gray(38)
+    } else if resp.hovered() {
+        Color32::from_gray(64)
+    } else {
+        Color32::from_gray(47)
+    };
+    ui.painter_at(rect).rect_filled(rect.shrink(1.0), 5.0, fill);
+    let icon = (size * 0.55).max(14.0);
+    egui::Image::new(src)
+        .fit_to_exact_size(Vec2::splat(icon))
+        .tint(if resp.hovered() {
+            Color32::WHITE
+        } else {
+            tint
+        })
+        .paint_at(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(icon)));
+    resp
+}
+
+/// Left-aligned, ellipsized row label that paints its own selection/hover
+/// background. `Button` centers its text inside a fixed-size slot, which made
+/// short brush and pack names look adrift; this keeps them flush left.
+fn row_label(ui: &mut egui::Ui, width: f32, text: &str, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), egui::Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let color = if active {
+        ui.visuals().selection.stroke.color
+    } else {
+        ui.visuals().text_color()
+    };
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(5.0, 1.0)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    text_ui.add(
+        egui::Label::new(egui::RichText::new(text).color(color))
+            .truncate()
+            .selectable(false)
+            .sense(egui::Sense::hover()),
+    );
+    resp
 }
 
 fn ensure_ext(mut p: PathBuf, ext: &str) -> PathBuf {
@@ -1573,6 +3503,111 @@ fn save_recent(recent: &[String]) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(s) = serde_json::to_string_pretty(recent) {
+        let _ = std::fs::write(path, s);
+    }
+}
+
+pub(crate) fn load_settings() -> AppSettings {
+    let path = crate::platform::settings_file();
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(s: &AppSettings) {
+    let path = crate::platform::settings_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(s) {
+        let _ = std::fs::write(path, s);
+    }
+}
+
+/// List display adapters via CIM (works on every Windows incl. laptops
+/// with hybrid graphics). Probed lazily; empty list = not available.
+fn detect_gpus() -> Vec<GpuInfo> {
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name)||$($_.AdapterRAM)\" }",
+        ])
+        .output();
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut gpus: Vec<GpuInfo> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (name, vram) = match line.split_once("||") {
+            Some((n, v)) => (n.trim().to_string(), v.trim().parse::<u64>().unwrap_or(0)),
+            None => (line.to_string(), 0),
+        };
+        if !name.is_empty() && !gpus.iter().any(|g| g.name == name) {
+            gpus.push(GpuInfo { name, vram });
+        }
+    }
+    gpus
+}
+
+/// Persisted imported brush presets: name + tool + config + the pack/// (file stem) they came from, so the selector can group them in folders.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ImportedPreset {
+    name: String,
+    tool: BrushTool,
+    config: BrushConfig,
+    source: String,
+}
+
+fn load_imported_presets() -> (Vec<BrushPreset>, HashMap<String, String>) {
+    let path = crate::platform::presets_file();
+    let mut presets = Vec::new();
+    let mut sources = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (presets, sources);
+    };
+    let Ok(list) = serde_json::from_str::<Vec<ImportedPreset>>(&text) else {
+        return (presets, sources);
+    };
+    for ip in list {
+        sources.insert(ip.name.clone(), ip.source);
+        presets.push(BrushPreset {
+            name: ip.name,
+            tool: ip.tool,
+            config: ip.config,
+        });
+    }
+    (presets, sources)
+}
+
+fn save_imported_presets(app: &DoodlApp) {
+    let path = crate::platform::presets_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let list: Vec<ImportedPreset> = app
+        .presets
+        .iter()
+        .filter_map(|p| {
+            app.preset_sources.get(&p.name).map(|source| ImportedPreset {
+                name: p.name.clone(),
+                tool: p.tool,
+                config: p.config.clone(),
+                source: source.clone(),
+            })
+        })
+        .collect();
+    if let Ok(s) = serde_json::to_string_pretty(&list) {
         let _ = std::fs::write(path, s);
     }
 }
@@ -1633,9 +3668,14 @@ fn brush_preview_sig(cfg: &BrushConfig) -> u64 {
     mix(cfg.hardness.to_bits() as u64);
     mix(cfg.spacing.to_bits() as u64);
     mix(cfg.jitter.to_bits() as u64);
+    mix(cfg.hue_jitter.to_bits() as u64);
+    mix(cfg.sat_jitter.to_bits() as u64);
+    mix(cfg.val_jitter.to_bits() as u64);
     mix(cfg.edge_boost.to_bits() as u64);
     mix(cfg.pressure_size as u64);
     mix(cfg.pressure_opacity as u64);
+    mix(cfg.min_size.to_bits() as u64);
+    mix(cfg.min_opacity.to_bits() as u64);
     if let Some(t) = &cfg.tip {
         mix(t.w as u64);
         mix(t.h as u64);
@@ -1650,63 +3690,140 @@ fn brush_preview_sig(cfg: &BrushConfig) -> u64 {
     h
 }
 
-/// Render a 132x40 stroke preview: gentle arch with a 0→1→0 pressure ramp
-/// so pressure taper (size + opacity) reads at a glance. Painted over a
-/// faint checker with the given FG color (`eraser` carves instead).
+/// One-line summary of what shapes a preset's stroke (used by the library rows).
+fn brush_summary(p: &BrushPreset) -> String {
+    let mut bits = vec![
+        format!("{:.0} px", p.config.size),
+        format!("{:.0}% opacity", p.config.opacity * 100.0),
+    ];
+    if p.config.pressure_size {
+        bits.push(format!("taper to {:.0}%", p.config.min_size * 100.0));
+    }
+    if p.config.pressure_opacity {
+        bits.push(format!("fade to {:.0}%", p.config.min_opacity * 100.0));
+    }
+    if let Some(t) = &p.config.tip {
+        bits.push(format!("tip {}", t.name));
+    }
+    bits.push(format!("{}", p.tool.name()));
+    bits.join(" · ")
+}
+
+/// 132x40 stroke preview for the brush panel.
 fn render_brush_preview(cfg: &BrushConfig, fg: [u8; 4], eraser: bool) -> ColorImage {
-    const W: u32 = 132;
-    const H: u32 = 40;
-    let mut px = vec![0u8; W as usize * H as usize * 4];
-    for y in 0..H {
-        for x in 0..W {
+    render_brush_preview_sized(cfg, fg, eraser, 132, 40)
+}
+
+/// Stroke preview at an arbitrary size: a gentle arch with a 0→1→0 pressure
+/// ramp, so taper (size) and fading (opacity) read at a glance. Painted over
+/// a faint checker with the given FG color (`eraser` carves instead). The dab
+/// size is clamped so very large brushes still read as a stroke, not a box.
+fn render_brush_preview_sized(
+    cfg: &BrushConfig,
+    fg: [u8; 4],
+    eraser: bool,
+    w: u32,
+    h: u32,
+) -> ColorImage {
+    let mut px = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h {
+        for x in 0..w {
             let bg = if ((x / 5 + y / 5) % 2) == 0 { 46 } else { 58 };
-            let i = (y as usize * W as usize + x as usize) * 4;
+            let i = (y as usize * w as usize + x as usize) * 4;
             px[i..i + 4].copy_from_slice(&[bg, bg, bg, 255]);
         }
     }
     let mut bcfg = cfg.sanitized();
+    bcfg.size = bcfg.size.clamp(1.0, h as f32 * 0.65);
     bcfg.color = fg;
     let n = 44;
+    // Margin and arch amplitude scale with the height so the stroke stays
+    // inside the box whatever the preview size.
+    let margin = h as f32 * 0.22;
+    let amp = h as f32 * 0.22;
     let mut prev: Option<((f32, f32), f32)> = None;
     for i in 0..=n {
         let t = i as f32 / n as f32;
-        let x = 9.0 + t * (W as f32 - 18.0);
-        let y = H as f32 * 0.52 + (t * std::f32::consts::PI).sin() * 9.0;
+        let x = margin + t * (w as f32 - 2.0 * margin);
+        let y = h as f32 * 0.52 + (t * std::f32::consts::PI).sin() * amp;
         let p = (t * std::f32::consts::PI).sin().powf(0.75).clamp(0.0, 1.0);
         if let Some(((ax, ay), ap)) = prev {
             for d in &crate::brush::build_dabs(BrushTool::Brush, &bcfg, ax, ay, ap, x, y, p) {
                 let mut dd = *d;
                 dd.eraser = eraser;
-                crate::brush::apply_dab(&mut px, W, H, &dd, cfg.tip.as_ref());
+                crate::brush::apply_dab(&mut px, w, h, &dd, cfg.tip.as_ref(), None);
             }
         }
         prev = Some(((x, y), p));
     }
-    ColorImage::from_rgba_unmultiplied([W as usize, H as usize], &px)
+    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px)
 }
 
 /// Hue ring texture: angle = hue, radius across the ring = saturation.
-fn hue_wheel_image(size: u32) -> ColorImage {
+/// Hue wheel rendered as a ring: full-saturation hue on an annulus,
+/// transparent middle so the picker shows through.
+/// The annulus runs from 0.79 to the texture edge so the wheel spans the full
+/// width of the sidebar at any size; the rim is feathered by about one texel
+/// so a resized sidebar does not show a hard, jagged edge.
+fn hue_ring_image(size: u32) -> ColorImage {
     use crate::common::hsv_to_rgb;
     let mut px = vec![0u8; size as usize * size as usize * 4];
+    // One texel of radius, in normalised units, for the soft edges.
+    let feather = 1.0 / (size as f32 * 0.5).max(1.0);
     for y in 0..size {
         for x in 0..size {
             let dx = (x as f32 + 0.5) / size as f32 * 2.0 - 1.0;
             let dy = (y as f32 + 0.5) / size as f32 * 2.0 - 1.0;
             let r = (dx * dx + dy * dy).sqrt();
-            let i = (y as usize * size as usize + x as usize) * 4;
-            if (0.60..=1.0).contains(&r) {
-                let mut hue = dy.atan2(dx).to_degrees();
-                if hue < 0.0 {
-                    hue += 360.0;
-                }
-                let sat = ((r - 0.60) / 0.40).clamp(0.0, 1.0);
-                let [nr, ng, nb] = hsv_to_rgb(hue, sat, 1.0);
-                px[i..i + 4].copy_from_slice(&[nr, ng, nb, 255]);
+            let inside = ((r - 0.79) / feather).clamp(0.0, 1.0);
+            let outside = ((1.0 - r) / feather).clamp(0.0, 1.0);
+            let alpha = (inside * outside * 255.0).round() as u8;
+            if alpha == 0 {
+                continue;
             }
+            let mut hue = dy.atan2(dx).to_degrees();
+            if hue < 0.0 {
+                hue += 360.0;
+            }
+            let [nr, ng, nb] = hsv_to_rgb(hue, 1.0, 1.0);
+            let i = (y as usize * size as usize + x as usize) * 4;
+            px[i..i + 4].copy_from_slice(&[nr, ng, nb, alpha]);
         }
     }
     ColorImage::from_rgba_unmultiplied([size as usize, size as usize], &px)
+}
+
+/// Plot of the pen response curve: x = raw pressure, y = the pressure the
+/// brush receives. The faint diagonal is the 1:1 reference, so a curve that
+/// departs from linear is readable at a glance.
+fn pressure_curve_preview(ui: &mut egui::Ui, sensitivity: f32) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 44.0),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_top()],
+        egui::Stroke::new(
+            1.0,
+            ui.visuals().widgets.noninteractive.bg_stroke.color,
+        ),
+    );
+    let curve = ui.visuals().selection.bg_fill;
+    let mut prev: Option<egui::Pos2> = None;
+    for i in 0..=48 {
+        let x = i as f32 / 48.0;
+        let y = crate::brush::apply_pressure_curve(x, sensitivity);
+        let p = egui::pos2(
+            rect.left() + x * rect.width(),
+            rect.bottom() - y * rect.height(),
+        );
+        if let Some(q) = prev {
+            painter.line_segment([q, p], egui::Stroke::new(1.5, curve));
+        }
+        prev = Some(p);
+    }
 }
 
 /// Saturation/value square for a fixed hue.
@@ -1774,6 +3891,8 @@ fn sv_triangle_image(size: u32, hue: f32) -> ColorImage {
 }
 
 /// Render a layer thumbnail (nearest, baked over mid gray for transparency).
+/// Layer thumbnail: the layer's pixels with their alpha kept, so the row can
+/// draw the transparency checker underneath (Photoshop-style).
 fn layer_thumbnail(layer: &crate::document::Layer, full_w: u32, full_h: u32) -> ColorImage {
     let tw = 48u32;
     let th = ((full_h as f32 * tw as f32 / full_w as f32).round() as u32).clamp(1, 48);
@@ -1783,28 +3902,148 @@ fn layer_thumbnail(layer: &crate::document::Layer, full_w: u32, full_h: u32) -> 
             let sx = ((x as f32 * full_w as f32 / tw as f32) as u32).min(full_w - 1);
             let sy = ((y as f32 * full_h as f32 / th as f32) as u32).min(full_h - 1);
             let s = layer.pixel(full_w, sx, sy);
-            let a = s[3] as f32 / 255.0;
-            let bg = 70.0;
-            px.push((s[0] as f32 * a + bg * (1.0 - a)).round() as u8);
-            px.push((s[1] as f32 * a + bg * (1.0 - a)).round() as u8);
-            px.push((s[2] as f32 * a + bg * (1.0 - a)).round() as u8);
-            px.push(255);
+            px.extend_from_slice(&[s[0], s[1], s[2], s[3]]);
         }
     }
     ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &px)
+}
+
+/// Greyscale preview of a layer mask (white = visible, black = hidden),
+/// sampled the same way as [`layer_thumbnail`].
+fn mask_thumbnail(mask: &[u8], full_w: u32, full_h: u32) -> ColorImage {
+    let tw = 48u32;
+    let th = ((full_h as f32 * tw as f32 / full_w as f32).round() as u32).clamp(1, 48);
+    let mut px = Vec::with_capacity(tw as usize * th as usize * 4);
+    for y in 0..th {
+        for x in 0..tw {
+            let sx = ((x as f32 * full_w as f32 / tw as f32) as u32).min(full_w - 1);
+            let sy = ((y as f32 * full_h as f32 / th as f32) as u32).min(full_h - 1);
+            let v = mask[(sy * full_w + sx) as usize];
+            px.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &px)
+}
+
+/// Paint the classic transparency checkerboard (two greys, `cell` px squares).
+/// Paints the outline of a tip stamp centred on `center`, scaled as the engine
+/// stamps it (longest side = `screen_size`) and turned by the authored tip
+/// rotation. The outline traces the alpha mask edge on a grid of at most 64
+/// cells per side. Returns false when the stamp is too small to outline.
+fn paint_tip_outline(
+    painter: &egui::Painter,
+    tip: &crate::brush::BrushTip,
+    screen_size: f32,
+    center: egui::Pos2,
+    stroke_angle: f32,
+) -> bool {
+    let (w, h) = (tip.w as f32, tip.h as f32);
+    let long = w.max(h);
+    let s = screen_size / long;
+    if s * long < 3.0 {
+        return false;
+    }
+    let (gw, gh) = if tip.w >= tip.h {
+        (64, ((64.0 * h / w).round() as u32).max(1))
+    } else {
+        (((64.0 * w / h).round() as u32).max(1), 64)
+    };
+    let inside = |i: i32, j: i32| -> bool {
+        if i < 0 || j < 0 || i >= gw as i32 || j >= gh as i32 {
+            return false;
+        }
+        let tx = ((i as f32 + 0.5) / gw as f32 * w).min(w - 1.0) as usize;
+        let ty = ((j as f32 + 0.5) / gh as f32 * h).min(h - 1.0) as usize;
+        tip.alpha[ty * tip.w as usize + tx] >= 128
+    };
+    let (sin, cos) = (tip.rotation + stroke_angle).sin_cos();
+    // Tip-pixel offset from the stamp centre -> screen point.
+    let to_screen = |u: f32, v: f32| {
+        center + egui::vec2(cos * u - sin * v, sin * u + cos * v) * s
+    };
+    let ax = |i: f32| (i / gw as f32 - 0.5) * w;
+    let ay = |j: f32| (j / gh as f32 - 0.5) * h;
+    let mut edges: Vec<[egui::Pos2; 2]> = Vec::new();
+    for j in 0..gh as i32 {
+        for i in 0..gw as i32 {
+            if !inside(i, j) {
+                continue;
+            }
+            let (x0, x1) = (ax(i as f32), ax(i as f32 + 1.0));
+            let (y0, y1) = (ay(j as f32), ay(j as f32 + 1.0));
+            if !inside(i - 1, j) {
+                edges.push([to_screen(x0, y0), to_screen(x0, y1)]);
+            }
+            if !inside(i + 1, j) {
+                edges.push([to_screen(x1, y0), to_screen(x1, y1)]);
+            }
+            if !inside(i, j - 1) {
+                edges.push([to_screen(x0, y0), to_screen(x1, y0)]);
+            }
+            if !inside(i, j + 1) {
+                edges.push([to_screen(x0, y1), to_screen(x1, y1)]);
+            }
+        }
+    }
+    for e in &edges {
+        painter.line_segment(*e, egui::Stroke::new(2.5, Color32::BLACK));
+    }
+    for e in &edges {
+        painter.line_segment(*e, egui::Stroke::new(1.2, Color32::WHITE));
+    }
+    true
+}
+
+/// Insertion gap (0..=n, in layer-index space) under the pointer's `y`: the
+/// layers at or above the gap are the rows whose centre sits above the
+/// pointer. `rows` holds one rect per layer, indexed by layer.
+fn layer_drop_gap(rows: &[egui::Rect], y: f32) -> usize {
+    rows.len() - rows.iter().filter(|r| r.center().y <= y).count()
+}
+
+fn paint_checker(ui: &egui::Ui, rect: egui::Rect, cell: f32) {
+    let dark = Color32::from_gray(150);
+    let light = Color32::from_gray(190);
+    ui.painter().rect_filled(rect, 0.0, dark);
+    let cols = (rect.width() / cell).ceil() as i32;
+    let rows = (rect.height() / cell).ceil() as i32;
+    for j in 0..rows {
+        for i in 0..cols {
+            if (i + j) % 2 == 0 {
+                continue;
+            }
+            let x0 = rect.min.x + i as f32 * cell;
+            let y0 = rect.min.y + j as f32 * cell;
+            let cell_rect = egui::Rect::from_min_max(
+                egui::pos2(x0, y0),
+                egui::pos2((x0 + cell).min(rect.max.x), (y0 + cell).min(rect.max.y)),
+            );
+            ui.painter().rect_filled(cell_rect, 0.0, light);
+        }
+    }
+}
+
+/// Largest size with `src`'s aspect ratio that still fits inside `avail`.
+pub(crate) fn fit_size(avail: Vec2, src: Vec2) -> Vec2 {
+    if src.x <= 0.0 || src.y <= 0.0 {
+        return avail;
+    }
+    let s = (avail.x / src.x).min(avail.y / src.y);
+    Vec2::new(src.x * s, src.y * s)
 }
 
 // ---------------------------------------------------------------------------
 // eframe::App (0.36 API: ui instead of update)
 // ---------------------------------------------------------------------------
 
-impl eframe::App for CanvasForgeApp {
+impl eframe::App for DoodlApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let frame_t0 = Instant::now();
         self.frame_count += 1;
         // Install the Windows pen hook (idempotent; enables real pressure).
         crate::platform_win::install_for_frame(frame);
+        self.sync_discord_presence();
 
         // Intercept window close when dirty — unless the user already
         // confirmed the exit (otherwise "Exit without saving" would be
@@ -1820,6 +4059,14 @@ impl eframe::App for CanvasForgeApp {
         }
 
         self.handle_shortcuts(&ctx);
+        // Paint-on-mask only applies while a brush tool is active on a layer
+        // that has a mask; otherwise strokes would hit pixels unexpectedly.
+        if self.mask_edit
+            && (self.tool.brush_tool().is_none()
+                || self.doc.layers.get(self.doc.active).map_or(true, |l| l.mask.is_none()))
+        {
+            self.mask_edit = false;
+        }
         self.autosave_tick();
         self.refresh_display(&ctx);
 
@@ -1837,17 +4084,22 @@ impl eframe::App for CanvasForgeApp {
 
         egui::Panel::left("tools")
             .resizable(true)
-            .default_size(150.0)
-            .min_size(64.0)
+            .default_size(300.0)
+            // Slim margins so the rail still works as an icon strip.
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(4, 2)),
+            )
             .show(ui, |ui| {
-                self.left_toolbar(ui);
+                Self::clipped_panel_content(ui, |ui| self.left_toolbar(ui));
             });
 
         egui::Panel::right("right")
             .resizable(true)
             .default_size(264.0)
+            .min_size(88.0)
             .show(ui, |ui| {
-                self.right_panels(&ctx, ui);
+                Self::clipped_panel_content(ui, |ui| self.right_panels(ui));
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1886,9 +4138,12 @@ impl eframe::App for CanvasForgeApp {
 // UI pieces
 // ---------------------------------------------------------------------------
 
-impl CanvasForgeApp {
+impl DoodlApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let typing = ctx.egui_wants_keyboard_input();
+        // Only a live text edit should swallow keys — clicking a regular
+        // widget (button/slider/combo) also sets egui's memory focus, and
+        // using that would silently disable every shortcut afterwards.
+        let typing = ctx.text_edit_focused();
         let ctrl_held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
         ctx.input_mut(|i| {
             if typing || ctrl_held {
@@ -1947,6 +4202,7 @@ impl CanvasForgeApp {
                 if self.tool.brush_tool().is_some() {
                     self.brush.color = self.fg;
                 }
+                self.sync_picker_from_fg();
             }
         });
         let (ctrl, key_z, key_y, key_s, key_o, key_n, key_a, key_plus, key_minus, key_0) = ctx
@@ -1964,7 +4220,7 @@ impl CanvasForgeApp {
                     i.key_pressed(egui::Key::Num0),
                 )
             });
-        let typing_now = ctx.egui_wants_keyboard_input();
+        let typing_now = ctx.text_edit_focused();
         if ctrl && key_z && !typing_now {
             if ctx.input(|i| i.modifiers.shift) {
                 self.redo();
@@ -2002,6 +4258,7 @@ impl CanvasForgeApp {
             self.show_new_doc = true;
         }
         if ctrl && key_a && !typing_now {
+            self.commit_transform();
             self.selection = Some(Selection::rect(IRect::new(
                 0,
                 0,
@@ -2035,28 +4292,49 @@ impl CanvasForgeApp {
             self.active_preset = None;
         }
         // Selection & clipboard keys.
-        let (esc, del, key_c, key_x, key_v) = ctx.input(|i| {
+        let (esc, del, key_c, key_x, key_v, enter) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
                 i.key_pressed(egui::Key::C),
                 i.key_pressed(egui::Key::X),
                 i.key_pressed(egui::Key::V),
+                i.key_pressed(egui::Key::Enter),
             )
         });
-        if esc {
+        // Esc first undoes an in-progress move/scale/rotate; a second Esc
+        // (box back at identity) drops the selection.
+        let xform_moved = self
+            .xform_op
+            .as_ref()
+            .is_some_and(|op| op.xf != op.start);
+        if esc && self.persp_op.is_some() {
+            self.cancel_perspective();
+        } else if esc && xform_moved {
+            self.cancel_transform();
+        } else if esc {
+            self.cancel_transform();
             self.cancel_move();
             self.shape_draft = None;
             self.select_draft = None;
             self.lasso_path.clear();
             self.poly_points.clear();
             self.crop_anchor = None;
+            self.crop_origin = None;
             if self.selection.take().is_some() {
                 self.status = "Selection cleared.".into();
             }
         }
+        // delete_selection commits an open transform first, so Delete removes the transformed result.
         if del && !typing_now && self.move_op.is_none() {
             self.delete_selection();
+        }
+        if enter && !typing_now {
+            if self.xform_op.is_some() || self.persp_op.is_some() {
+                self.commit_transform();
+            } else if self.tool == Tool::Crop && self.crop_rect.is_some() {
+                self.apply_crop();
+            }
         }
         if ctrl && key_c && !typing_now {
             self.copy_selection(false);
@@ -2103,6 +4381,7 @@ impl CanvasForgeApp {
                 }
                 ui.separator();
                 if ui.button("Export PNG…").clicked() {
+                    self.commit_transform();
                     if let Some(p) = crate::platform::pick_export_png() {
                         let p = ensure_ext(p, "png");
                         match crate::formats::export_png(&self.doc, &p) {
@@ -2112,6 +4391,7 @@ impl CanvasForgeApp {
                     }
                 }
                 if ui.button("Export JPEG…").clicked() {
+                    self.commit_transform();
                     if let Some(p) = crate::platform::pick_export_jpeg() {
                         let p = ensure_ext(p, "jpg");
                         match crate::formats::export_jpeg(&self.doc, &p, 90) {
@@ -2121,11 +4401,21 @@ impl CanvasForgeApp {
                     }
                 }
                 ui.separator();
+                if ui.button("Import reference image…").clicked() {
+                    match self.import_reference(ctx) {
+                        Ok(()) => {}
+                        Err(ForgeError::Cancelled) => {}
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                }
+                ui.separator();
                 if ui.button("Open Recovery Snapshot").clicked() {
                     let rec = crate::platform::recovery_file();
                     match crate::formats::load_native(&rec) {
                         Ok(d) => {
                             self.doc = d;
+                            self.xform_op = None;
+                            self.persp_op = None;
                             self.history.clear();
                             self.texture = None;
                             self.display_dirty = true;
@@ -2187,6 +4477,7 @@ impl CanvasForgeApp {
                 });
                 ui.separator();
                 if ui.button("Clear Layer").clicked() {
+                    self.commit_transform();
                     let before = self.doc.clone();
                     self.doc.clear_active_layer();
                     let after = self.doc.clone();
@@ -2194,6 +4485,7 @@ impl CanvasForgeApp {
                     self.mark_composite_dirty();
                 }
                 if ui.button("Fill Layer with FG").clicked() {
+                    self.commit_transform();
                     let before = self.doc.clone();
                     self.doc.fill_active_layer(self.fg);
                     let after = self.doc.clone();
@@ -2202,6 +4494,7 @@ impl CanvasForgeApp {
                 }
                 ui.separator();
                 if ui.button("Select All  (Ctrl+A)").clicked() {
+                    self.commit_transform();
                     self.selection = Some(Selection::rect(IRect::new(
                         0,
                         0,
@@ -2211,6 +4504,7 @@ impl CanvasForgeApp {
                     self.status = "Selected all.".into();
                 }
                 if ui.button("Deselect  (Esc)").clicked() {
+                    self.commit_transform();
                     self.selection = None;
                 }
                 ui.add_enabled_ui(self.selection.is_some(), |ui| {
@@ -2230,7 +4524,11 @@ impl CanvasForgeApp {
                     }
                 });
                 ui.separator();
+                if ui.button("Perspective").clicked() {
+                    self.begin_perspective();
+                }
                 if ui.button("Flip Horizontal").clicked() {
+                    self.commit_transform();
                     let before = self.doc.clone();
                     self.doc.flip_horizontal();
                     let after = self.doc.clone();
@@ -2239,6 +4537,7 @@ impl CanvasForgeApp {
                     self.mark_composite_dirty();
                 }
                 if ui.button("Flip Vertical").clicked() {
+                    self.commit_transform();
                     let before = self.doc.clone();
                     self.doc.flip_vertical();
                     let after = self.doc.clone();
@@ -2249,6 +4548,7 @@ impl CanvasForgeApp {
             });
             ui.menu_button("Layer", |ui| {
                 if ui.button("Add Layer").clicked() {
+                    self.commit_transform();
                     let before = self.doc.clone();
                     self.doc.add_layer(None);
                     let after = self.doc.clone();
@@ -2256,6 +4556,7 @@ impl CanvasForgeApp {
                     self.mark_composite_dirty();
                 }
                 if ui.button("Duplicate Layer").clicked() {
+                    self.commit_transform();
                     let idx = self.doc.active;
                     if let Err(e) = self
                         .history
@@ -2268,6 +4569,7 @@ impl CanvasForgeApp {
                     self.mark_composite_dirty();
                 }
                 if ui.button("Merge Down").clicked() {
+                    self.commit_transform();
                     let idx = self.doc.active;
                     if let Err(e) = self
                         .history
@@ -2279,6 +4581,7 @@ impl CanvasForgeApp {
                     self.mark_composite_dirty();
                 }
                 if ui.button("Flatten Image").clicked() {
+                    self.commit_transform();
                     let before = self.doc.clone();
                     self.doc.flatten();
                     let after = self.doc.clone();
@@ -2302,6 +4605,58 @@ impl CanvasForgeApp {
                     self.fit_requested = true;
                 }
                 ui.separator();
+                ui.checkbox(&mut self.show_grid, "Show grid");
+                ui.checkbox(&mut self.show_rulers, "Show rulers");
+                if self.reference.is_some() {
+                    ui.checkbox(&mut self.show_reference, "Reference image panel");
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Grid size");
+                    ui.add(egui::DragValue::new(&mut self.grid_size).range(2..=512).suffix(" px"));
+                });
+                ui.separator();
+                ui.menu_button("Mirror painting", |ui| {
+                    for m in [
+                        MirrorMode::Off,
+                        MirrorMode::Vertical,
+                        MirrorMode::Horizontal,
+                        MirrorMode::Both,
+                    ] {
+                        ui.radio_value(&mut self.mirror, m, m.label());
+                    }
+                    ui.separator();
+                    let (mut ax, mut ay) = self.mirror_axis();
+                    let (w, h) = (self.doc.width as f32, self.doc.height as f32);
+                    ui.horizontal(|ui| {
+                        ui.label("Axis X");
+                        if ui
+                            .add(egui::DragValue::new(&mut ax).range(0.0..=w).suffix(" px"))
+                            .changed()
+                        {
+                            self.mirror_x = Some(ax);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Axis Y");
+                        if ui
+                            .add(egui::DragValue::new(&mut ay).range(0.0..=h).suffix(" px"))
+                            .changed()
+                        {
+                            self.mirror_y = Some(ay);
+                        }
+                    });
+                    if ui.button("Centre axes").clicked() {
+                        self.mirror_x = None;
+                        self.mirror_y = None;
+                    }
+                })
+                .response
+                .on_hover_text("Reflect brush, pencil and eraser strokes across the mirror axes");
+                ui.separator();
+                if ui.button("Settings…").clicked() {
+                    self.show_settings = true;
+                }
+                ui.separator();
                 ui.checkbox(&mut self.perf, "Performance overlay")
                     .on_hover_text("Show frame/composite/upload timings in the status bar");
             });
@@ -2312,7 +4667,7 @@ impl CanvasForgeApp {
                 if ui.button("Keyboard Shortcuts").clicked() {
                     self.show_shortcuts = true;
                 }
-                if ui.button("About CanvasForge").clicked() {
+                if ui.button("About Doodl").clicked() {
                     self.show_about = true;
                 }
             });
@@ -2406,7 +4761,7 @@ impl CanvasForgeApp {
                         }
                     }
                     None => {
-                        ui.weak("drag on canvas, or type a size:");
+                        ui.weak("drag the handles to resize, drag inside to move:");
                         let mut w = self.doc.width as i32;
                         let mut h = self.doc.height as i32;
                         ui.label("W");
@@ -2435,6 +4790,7 @@ impl CanvasForgeApp {
                 if do_clear {
                     self.crop_rect = None;
                     self.crop_anchor = None;
+                    self.crop_origin = None;
                 }
             }
             if self.tool.is_shape() {
@@ -2443,6 +4799,14 @@ impl CanvasForgeApp {
                 ui.weak("Shift: square / circle").on_hover_text(
                     "Hold Shift while dragging a rectangle or ellipse to constrain proportions",
                 );
+            }
+            if self.tool == Tool::Fill {
+                ui.separator();
+                ui.label("Tolerance");
+                ui.add(egui::Slider::new(&mut self.fill_tolerance, 0.0..=100.0).suffix("%"))
+                    .on_hover_text(
+                        "How close a colour must be to the clicked pixel to fill. 0% fills only identical pixels.",
+                    );
             }
             ui.separator();
             ui.label("Size");
@@ -2468,10 +4832,24 @@ impl CanvasForgeApp {
             }
             ui.separator();
             ui.label(format!("Zoom {:.0}%", self.zoom * 100.0));
-            if ui.small_button("-").clicked() {
+            if icon_button(
+                ui,
+                egui::include_image!("../assets/icons/zoom-out.svg"),
+                Color32::from_gray(200),
+                "Zoom out",
+            )
+            .clicked()
+            {
                 self.zoom = (self.zoom / 1.2).clamp(0.05, 16.0);
             }
-            if ui.small_button("+").clicked() {
+            if icon_button(
+                ui,
+                egui::include_image!("../assets/icons/zoom-in.svg"),
+                Color32::from_gray(200),
+                "Zoom in",
+            )
+            .clicked()
+            {
                 self.zoom = (self.zoom * 1.2).clamp(0.05, 16.0);
             }
             if ui.small_button("Fit").clicked() {
@@ -2481,6 +4859,10 @@ impl CanvasForgeApp {
     }
 
     fn left_toolbar(&mut self, ui: &mut egui::Ui) {
+        // Under ~96 px the panel becomes an icon rail: preset rows, sliders and
+        // labels would only be clipped clutter at that width.
+        let rail = ui.available_width() < 96.0;
+        let btn = ui.available_width().clamp(24.0, 40.0);
         // Tools grid (wraps to panel width).
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(2.0);
@@ -2498,27 +4880,54 @@ impl CanvasForgeApp {
                 Tool::Crop,
                 Tool::Hand,
             ] {
-                if icon_tool_button(ui, t, self.tool == t) {
+                if icon_tool_button(ui, t, self.tool == t, btn) {
                     self.tool = t;
                     self.shape_draft = None;
                     self.select_draft = None;
                     self.cancel_move();
+                    // Crop state belongs to the Crop tool only.
+                    if t != Tool::Crop {
+                        self.crop_rect = None;
+                        self.crop_handle = None;
+                        self.crop_anchor = None;
+                        self.crop_origin = None;
+                    }
                 }
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt("left_scroll")
-            .show(ui, |ui| {
-                self.brush_section(ui);
-                ui.separator();
-                self.stabilizer_section(ui);
-            });
+        if !rail {
+            egui::ScrollArea::vertical()
+                .id_salt("left_scroll")
+                .auto_shrink([false, false])
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    drag: egui::scroll_area::DragScroll::Never,
+                    ..Default::default()
+                })
+                .show(ui, |ui| {
+                    self.brush_section(ui);
+                    ui.separator();
+                    self.stabilizer_section(ui);
+                });
+        }
         ui.separator();
         // Photoshop-style FG/BG swatches, always visible at bottom-left.
+        if rail {
+            // Stack the swatches instead of overflowing with labels.
+            ui.vertical_centered(|ui| {
+                let fg_before = self.fg;
+                ui.color_edit_button_srgba_unmultiplied(&mut self.fg);
+                ui.color_edit_button_srgba_unmultiplied(&mut self.bg);
+                if self.fg != fg_before {
+                    self.brush.color = self.fg;
+                    self.active_preset = None;
+                    self.sync_picker_from_fg();
+                }
+            });
+            return;
+        }
+        let fg_before = self.fg;
         ui.horizontal(|ui| {
-            let fg_before = self.fg;
-            let bg_before = self.bg;
             ui.label("FG");
             ui.color_edit_button_srgba_unmultiplied(&mut self.fg);
             ui.label("BG");
@@ -2526,8 +4935,8 @@ impl CanvasForgeApp {
             if self.fg != fg_before {
                 self.brush.color = self.fg;
                 self.active_preset = None;
+                self.sync_picker_from_fg();
             }
-            let _ = bg_before;
             if ui
                 .small_button("X")
                 .on_hover_text("Swap FG/BG (X)")
@@ -2535,6 +4944,7 @@ impl CanvasForgeApp {
             {
                 std::mem::swap(&mut self.fg, &mut self.bg);
                 self.brush.color = self.fg;
+                self.sync_picker_from_fg();
             }
         });
         ui.monospace(format!(
@@ -2543,9 +4953,84 @@ impl CanvasForgeApp {
         ));
     }
 
+    /// Pressure tuning. Only shown when Settings > "Show pressure controls"
+    /// is on; the brush keeps its defaults (size on, opacity off, 0.85 response,
+    /// 10% smallest size) either way.
+    fn pressure_controls(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .checkbox(&mut self.brush.pressure_size, "Pressure -> size")
+            .changed()
+        {
+            self.active_preset = None;
+        }
+        if ui
+            .checkbox(&mut self.brush.pressure_opacity, "Pressure -> opacity")
+            .changed()
+        {
+            self.active_preset = None;
+        }
+        // Floors: what pressure 0 maps to. 0% tapers to a point and fades out;
+        // raising them keeps a visible core at the lightest touch.
+        ui.horizontal(|ui| {
+            ui.label("Min size");
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.brush.min_size, 0.0..=1.0)
+                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                )
+                .on_hover_text("Size at zero pressure — 0% tapers the stroke to a point")
+                .changed()
+            {
+                self.active_preset = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Min opacity");
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.brush.min_opacity, 0.0..=1.0)
+                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                )
+                .on_hover_text("Opacity at zero pressure — 0% lets the stroke fade out")
+                .changed()
+            {
+                self.active_preset = None;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Response");
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.brush.pressure_sensitivity, 0.2..=3.0)
+                        .fixed_decimals(2),
+                )
+                .on_hover_text(
+                    "Above 1.00 needs a firmer press for full size (more contrast). \
+                     Below 1.00 responds to a lighter touch. Applied to size and opacity.",
+                )
+                .changed()
+            {
+                self.active_preset = None;
+            }
+        });
+        pressure_curve_preview(ui, self.brush.pressure_sensitivity);
+        if !crate::platform_win::pen_hook_installed() {
+            ui.weak("Pressure: pen hook not installed — mouse reads 1.0.");
+        } else if crate::platform_win::pen_packet_count() == 0 {
+            ui.weak("Pressure: no pen packets — check the tablet driver's Wintab service.");
+        } else if !crate::platform_win::pen_has_pressure() {
+            ui.weak("Pressure: pen detected but the driver reports no pressure.");
+        } else {
+            ui.label("Pressure: live pen data (size + opacity).");
+        }
+    }
+
     /// Brush presets, size quick-pick, texture, tips. Lives under the tools.
     fn brush_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("Brushes");
+        // Sliders track the sidebar instead of keeping egui's default 100 px
+        // track, which pushed their values past the panel edge when narrow.
+        ui.spacing_mut().slider_width = (ui.available_width() - 130.0).clamp(36.0, 200.0);
         ui.horizontal_wrapped(|ui| {
             ui.label("Size");
             for s in [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
@@ -2556,32 +5041,140 @@ impl CanvasForgeApp {
                 }
             }
         });
-        let presets = self.presets.clone();
-        let active = self.active_preset.clone();
-        for p in &presets {
-            let sel = active.as_deref() == Some(p.name.as_str());
-            if ui
-                .selectable_label(sel, format!("{} · {:.0}px", p.name, p.config.size))
-                .clicked()
-            {
-                self.tool = match p.tool {
-                    BrushTool::Brush => Tool::Brush,
-                    BrushTool::Pencil => Tool::Pencil,
-                    BrushTool::Eraser => Tool::Eraser,
-                };
-                self.brush = p.config.clone();
-                if !matches!(p.tool, BrushTool::Eraser) {
-                    self.brush.color = self.fg;
-                }
-                self.active_preset = Some(p.name.clone());
-                self.status = format!("Preset '{}' — {:.0}px.", p.name, p.config.size);
+        // Iterate by index and only clone the one preset the user clicks.
+        // Deep-cloning the whole list every frame (a tip can be tens of KB)
+        // was what made this panel crawl at a few frames per second.
+        let builtin: Vec<usize> = (0..self.presets.len())
+            .filter(|&i| !self.preset_sources.contains_key(&self.presets[i].name))
+            .collect();
+        let mut sources: Vec<String> = self.preset_sources.values().cloned().collect();
+        sources.sort();
+        sources.dedup();
+        for idx in builtin {
+            if self.preset_row(ui, idx) {
+                return;
             }
         }
+        for source in &sources {
+            ui.separator();
+            let collapsed = self.collapsed_packs.contains(source);
+            let mut delete_pack = false;
+            // Pack header: a hand-drawn chevron (the bundled fonts have no
+            // ▸/▾ glyphs, so text arrows came out as tofu boxes), a truncated
+            // name button, and a "…" menu.
+            ui.horizontal(|ui| {
+                let (chev, chev_resp) = ui.allocate_exact_size(
+                    Vec2::new(14.0, 18.0),
+                    egui::Sense::click(),
+                );
+                let c = chev.center();
+                let stroke = egui::Stroke::new(1.6, Color32::from_gray(205));
+                let p = ui.painter();
+                if collapsed {
+                    p.line_segment([c + Vec2::new(-2.5, -3.5), c + Vec2::new(2.0, 0.0)], stroke);
+                    p.line_segment([c + Vec2::new(2.0, 0.0), c + Vec2::new(-2.5, 3.5)], stroke);
+                } else {
+                    p.line_segment([c + Vec2::new(-3.5, -2.0), c + Vec2::new(0.0, 2.0)], stroke);
+                    p.line_segment([c + Vec2::new(0.0, 2.0), c + Vec2::new(3.5, -2.0)], stroke);
+                }
+                let mut toggle = chev_resp.clicked();
+                // Right-to-left so the "…" menu stays pinned to the right edge
+                // and the name fills the room left of it, with no guessed reserve.
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 22.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.menu_button("…", |ui| {
+                            if ui.button("Delete pack").clicked() {
+                                delete_pack = true;
+                            }
+                        });
+                        let w = ui.available_width().max(40.0);
+                        if row_label(ui, w, source, false).clicked() {
+                            toggle = true;
+                        }
+                    },
+                );
+                if toggle {
+                    if collapsed {
+                        self.collapsed_packs.remove(source);
+                    } else {
+                        self.collapsed_packs.insert(source.clone());
+                    }
+                }
+            });
+            if delete_pack {
+                self.delete_imported_pack(source);
+                return;
+            }
+            if !collapsed {
+                let in_pack: Vec<usize> = (0..self.presets.len())
+                    .filter(|&i| {
+                        self.preset_sources
+                            .get(&self.presets[i].name)
+                            .map(String::as_str)
+                            == Some(source.as_str())
+                    })
+                    .collect();
+                for idx in in_pack {
+                    if self.preset_row(ui, idx) {
+                        return;
+                    }
+                }
+            }
+        }
+        // Live stroke preview beside the brushes: arched stroke with a
+        // 0→1→0 pressure ramp so the taper reads at a glance.
+        ui.label("Stroke preview (pressure taper)");
+        let eraser = matches!(self.tool, Tool::Eraser);
+        let sig = brush_preview_sig(&self.brush).wrapping_add(eraser as u64);
+        if self.preview_sig != sig || self.preview_tex.is_none() {
+            let img = render_brush_preview(&self.brush, self.fg, eraser);
+            let tex = ui
+                .ctx()
+                .load_texture("brush-preview", img, TextureOptions::NEAREST);
+            self.preview_tex = Some(tex);
+            self.preview_sig = sig;
+        }
+        if let Some(tex) = &self.preview_tex {
+            ui.image((tex.id(), Vec2::new(132.0, 40.0)));
+        }
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label("Texture");
             if ui
                 .add(egui::Slider::new(&mut self.brush.jitter, 0.0..=1.0))
                 .on_hover_text("Per-dab grain: randomizes position, size and opacity")
+                .changed()
+            {
+                self.active_preset = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Hue jitter");
+            if ui
+                .add(egui::Slider::new(&mut self.brush.hue_jitter, 0.0..=1.0))
+                .on_hover_text("Per-dab hue variation (color dynamics)")
+                .changed()
+            {
+                self.active_preset = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Sat jitter");
+            if ui
+                .add(egui::Slider::new(&mut self.brush.sat_jitter, 0.0..=1.0))
+                .on_hover_text("Per-dab saturation variation (color dynamics)")
+                .changed()
+            {
+                self.active_preset = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Val jitter");
+            if ui
+                .add(egui::Slider::new(&mut self.brush.val_jitter, 0.0..=1.0))
+                .on_hover_text("Per-dab brightness variation (color dynamics)")
                 .changed()
             {
                 self.active_preset = None;
@@ -2596,22 +5189,8 @@ impl CanvasForgeApp {
                 self.active_preset = None;
             }
         });
-        if ui
-            .checkbox(&mut self.brush.pressure_size, "Pressure → size")
-            .changed()
-        {
-            self.active_preset = None;
-        }
-        if ui
-            .checkbox(&mut self.brush.pressure_opacity, "Pressure → opacity")
-            .changed()
-        {
-            self.active_preset = None;
-        }
-        if crate::pressure_available() {
-            ui.label("Pressure: live pen data (size + opacity).");
-        } else {
-            ui.weak("Pressure: no pen detected — mouse reads 1.0.");
+        if self.settings.show_pressure_controls {
+            self.pressure_controls(ui);
         }
         ui.separator();
         ui.heading("Tips");
@@ -2630,7 +5209,8 @@ impl CanvasForgeApp {
                 }
             });
         });
-        // Active tip preview.
+        // Active tip preview, tinted with the FG color (the tip is an
+        // alpha mask the engine paints in the current color).
         if let Some(tip) = self.brush.tip.clone() {
             let rebuild = self.tip_tex.as_ref().map(|(n, _)| n) != Some(&tip.name);
             if rebuild {
@@ -2642,7 +5222,7 @@ impl CanvasForgeApp {
                         let sx = ((x as f32 * tip.w as f32 / tw as f32) as u32).min(tip.w - 1);
                         let sy = ((y as f32 * tip.h as f32 / th as f32) as u32).min(tip.h - 1);
                         let a = tip.alpha[(sy * tip.w + sx) as usize];
-                        px.extend_from_slice(&[a, a, a, 255]);
+                        px.extend_from_slice(&[self.fg[0], self.fg[1], self.fg[2], a]);
                     }
                 }
                 let img = ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &px);
@@ -2660,54 +5240,324 @@ impl CanvasForgeApp {
                 ui.label(format!("{} ({}x{})", tip.name, tip.w, tip.h));
             });
         }
-        let tips = self.tips.clone();
-        let current = self.brush.tip.as_ref().map(|t| t.name.clone());
-        for t in &tips {
-            ui.horizontal(|ui| {
-                let sel = current.as_deref() == Some(t.name.as_str());
-                if ui.selectable_label(sel, &t.name).clicked() {
-                    self.brush.tip = Some(t.clone());
-                    self.tip_tex = None;
-                    self.active_preset = None;
-                    self.status = format!("Tip '{}' active.", t.name);
-                }
-                if ui.small_button("del").on_hover_text("Delete tip").clicked() {
-                    self.delete_tip(&t.name.clone());
-                }
-            });
-        }
         ui.horizontal(|ui| {
             if ui
                 .small_button("Bundle…")
-                .on_hover_text("Import .cfbrush bundle or Krita .kpp preset")
+                .on_hover_text("Import .dbrush bundle or Krita .kpp preset")
                 .clicked()
             {
                 self.import_brush_bundle();
             }
             if ui
                 .small_button("Export…")
-                .on_hover_text("Save the current brush as a shareable .cfbrush bundle")
+                .on_hover_text("Save the current brush as a shareable .dbrush bundle")
                 .clicked()
             {
                 self.export_brush_bundle();
             }
+            if ui
+                .small_button("Library…")
+                .on_hover_text("Preview, pick and install brushes in a large list")
+                .clicked()
+            {
+                self.show_brush_library = true;
+            }
         });
-        // Live stroke preview: arched stroke with a 0→1→0 pressure ramp so
-        // the taper (pressure → size/opacity) is visible.
-        ui.label("Stroke preview (pressure taper)");
-        let eraser = matches!(self.tool, Tool::Eraser);
-        let sig = brush_preview_sig(&self.brush).wrapping_add(eraser as u64);
-        if self.preview_sig != sig || self.preview_tex.is_none() {
-            let img = render_brush_preview(&self.brush, self.fg, eraser);
-            let tex = ui
-                .ctx()
-                .load_texture("brush-preview", img, TextureOptions::NEAREST);
-            self.preview_tex = Some(tex);
-            self.preview_sig = sig;
+    }
+
+    /// One preset row: mini stroke preview next to the name, size readout,
+    /// and a delete button for imported brushes.
+    /// One preset row in the left panel. Returns `true` when the row removed
+    /// the preset, in which case the caller must stop iterating: the indices
+    /// it collected before the loop have shifted.
+    fn preset_row(&mut self, ui: &mut egui::Ui, idx: usize) -> bool {
+        let (name, size, sel) = {
+            let p = &self.presets[idx];
+            (
+                p.name.clone(),
+                p.config.size,
+                self.active_preset.as_deref() == Some(p.name.as_str()),
+            )
+        };
+        let imported = self.preset_sources.contains_key(&name);
+        let tex = self.preset_preview_tex(ui, idx);
+        let mut use_it = false;
+        let mut remove = false;
+        ui.horizontal(|ui| {
+            let img = egui::Image::new((tex.id(), Vec2::new(72.0, 22.0)))
+                .sense(egui::Sense::click());
+            if ui.add(img).clicked() {
+                use_it = true;
+            }
+            // Right-to-left: the remove control is placed first so it stays
+            // pinned to the row's right edge, and the name takes what is left.
+            // Sizing by the leftover width keeps the button from creeping left.
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 24.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if imported
+                        && icon_button(
+                            ui,
+                            egui::include_image!("../assets/icons/x.svg"),
+                            Color32::from_gray(170),
+                            "Remove from list",
+                        )
+                        .clicked()
+                    {
+                        remove = true;
+                    }
+                    let w = ui.available_width().max(40.0);
+                    if row_label(ui, w, &format!("{name} · {size:.0}px"), sel).clicked() {
+                        use_it = true;
+                    }
+                },
+            );
+        });
+        if use_it {
+            let p = self.presets[idx].clone();
+            self.apply_preset(&p);
         }
-        if let Some(tex) = &self.preview_tex {
-            ui.image((tex.id(), Vec2::new(132.0, 40.0)));
+        if remove {
+            self.delete_imported_preset(&name);
+            return true;
         }
+        false
+    }
+
+    /// Cached mini stroke preview for a preset. Uses a FIXED light tint so
+    /// previews stay stable while the user changes the foreground color.
+    fn preset_preview_tex(&mut self, ui: &mut egui::Ui, idx: usize) -> TextureHandle {
+        let key = self.presets[idx].name.clone();
+        if let Some(tex) = self.preset_previews.get(&key) {
+            return tex.clone();
+        }
+        if self.preset_previews.len() > 1024 {
+            self.preset_previews.clear();
+        }
+        let p = &self.presets[idx];
+        let eraser = matches!(p.tool, BrushTool::Eraser);
+        let img = render_brush_preview(&p.config, [235, 235, 235, 255], eraser);
+        let tex = ui
+            .ctx()
+            .load_texture(format!("preset-{key}"), img, TextureOptions::NEAREST);
+        self.preset_previews.insert(key, tex.clone());
+        tex
+    }
+
+    /// Cached large stroke preview for the brush library.
+    fn library_preview_tex(&mut self, ui: &mut egui::Ui, idx: usize) -> TextureHandle {
+        let key = format!("lib:{}", self.presets[idx].name);
+        if let Some(tex) = self.preset_previews.get(&key) {
+            return tex.clone();
+        }
+        if self.preset_previews.len() > 1024 {
+            self.preset_previews.clear();
+        }
+        let p = &self.presets[idx];
+        let eraser = matches!(p.tool, BrushTool::Eraser);
+        let img = render_brush_preview_sized(&p.config, [235, 235, 235, 255], eraser, 240, 60);
+        let tex = ui.ctx().load_texture(
+            format!("lib-preview-{}", p.name),
+            img,
+            TextureOptions::NEAREST,
+        );
+        self.preset_previews.insert(key, tex.clone());
+        tex
+    }
+
+    /// Make a preset the active brush (shared by the panel and the library).
+    fn apply_preset(&mut self, p: &BrushPreset) {
+        self.tool = match p.tool {
+            BrushTool::Brush => Tool::Brush,
+            BrushTool::Pencil => Tool::Pencil,
+            BrushTool::Eraser => Tool::Eraser,
+        };
+        self.brush = p.config.clone();
+        if !matches!(p.tool, BrushTool::Eraser) {
+            self.brush.color = self.fg;
+        }
+        self.active_preset = Some(p.name.clone());
+        self.tip_tex = None;
+        self.status = format!("Preset '{}' — {:.0}px.", p.name, p.config.size);
+    }
+
+    /// One row of the brush library: clickable stroke preview, name, a one-line
+    /// summary of what shapes the stroke, and Use / Remove.
+    fn library_row(&mut self, ui: &mut egui::Ui, idx: usize) -> bool {
+        let (name, summary, sel) = {
+            let p = &self.presets[idx];
+            (
+                p.name.clone(),
+                brush_summary(p),
+                self.active_preset.as_deref() == Some(p.name.as_str()),
+            )
+        };
+        let imported = self.preset_sources.contains_key(&name);
+        let tex = self.library_preview_tex(ui, idx);
+        let mut use_it = false;
+        let mut remove = false;
+        ui.horizontal(|ui| {
+            let img = egui::Image::new((tex.id(), Vec2::new(240.0, 60.0)))
+                .sense(egui::Sense::click());
+            if ui
+                .add(img)
+                .on_hover_text("Click the stroke to use this brush")
+                .clicked()
+            {
+                use_it = true;
+            }
+            ui.vertical(|ui| {
+                let name_resp = ui.add(
+                    egui::Label::new(egui::RichText::new(&name).strong().size(14.0))
+                        .selectable(false)
+                        .sense(egui::Sense::click()),
+                );
+                if name_resp.clicked() {
+                    use_it = true;
+                }
+                ui.weak(summary);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(sel, if sel { "Active" } else { "Use" })
+                        .clicked()
+                    {
+                        use_it = true;
+                    }
+                    if imported && ui.small_button("Remove").clicked() {
+                        remove = true;
+                    }
+                });
+            });
+        });
+        if remove {
+            self.delete_imported_preset(&name);
+            return true;
+        }
+        if use_it {
+            let p = self.presets[idx].clone();
+            self.apply_preset(&p);
+        }
+        false
+    }
+
+    /// Brush library: install packs, preview every brush, pick one.
+    fn brush_library_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_brush_library;
+        egui::Window::new("Brush library")
+            .open(&mut open)
+            .default_size([560.0, 460.0])
+            .min_width(360.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Install brushes…")
+                        .on_hover_text(
+                            "Import .dbrush (or legacy .cfbrush), Krita .kpp, Photoshop .abr, Procreate \
+                             .brush/.brushset, Clip Studio .sut or a PNG tip stamp",
+                        )
+                        .clicked()
+                    {
+                        self.import_brush_bundle();
+                    }
+                    if ui.button("Add PNG tip…").clicked() {
+                        self.import_brush_tip();
+                    }
+                    if ui.button("Export current…").clicked() {
+                        self.export_brush_bundle();
+                    }
+                    ui.weak(format!("{} brushes", self.presets.len()));
+                });
+                ui.separator();
+                // Flatten built-ins and packs into one row list, then draw only
+                // the rows near the viewport. A library can hold hundreds of
+                // brushes; laying every row out each frame (stroke texture +
+                // name + summary + buttons) is what made this dialog crawl.
+                enum LibRow {
+                    Header(String, usize),
+                    Preset(usize),
+                }
+                let mut rows: Vec<LibRow> = Vec::new();
+                let builtin: Vec<usize> = (0..self.presets.len())
+                    .filter(|&i| !self.preset_sources.contains_key(&self.presets[i].name))
+                    .collect();
+                if !builtin.is_empty() {
+                    rows.push(LibRow::Header("Built-in".to_owned(), builtin.len()));
+                    rows.extend(builtin.into_iter().map(LibRow::Preset));
+                }
+                let mut sources: Vec<String> =
+                    self.preset_sources.values().cloned().collect();
+                sources.sort();
+                sources.dedup();
+                for source in &sources {
+                    let in_pack: Vec<usize> = (0..self.presets.len())
+                        .filter(|&i| {
+                            self.preset_sources
+                                .get(&self.presets[i].name)
+                                .map(String::as_str)
+                                == Some(source.as_str())
+                        })
+                        .collect();
+                    rows.push(LibRow::Header(source.clone(), in_pack.len()));
+                    rows.extend(in_pack.into_iter().map(LibRow::Preset));
+                }
+
+                const ROW_H: f32 = 68.0;
+                const HEAD_H: f32 = 30.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("library_scroll")
+                    .auto_shrink([false, false])
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        drag: egui::scroll_area::DragScroll::Never,
+                        ..Default::default()
+                    })
+                    .show_viewport(ui, |ui, viewport| {
+                        let mut y = 0.0f32;
+                        let mut deleted = false;
+                        for row in &rows {
+                            let h = match row {
+                                LibRow::Header(..) => HEAD_H,
+                                LibRow::Preset(_) => ROW_H,
+                            };
+                            let visible =
+                                y + h >= viewport.min.y - 160.0 && y <= viewport.max.y + 160.0;
+                            if visible && !deleted {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width(), h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| match row {
+                                        LibRow::Header(name, count) => {
+                                            ui.separator();
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new(name).strong());
+                                                ui.weak(format!("{count}"));
+                                            });
+                                        }
+                                        LibRow::Preset(idx) => {
+                                            if self.library_row(ui, *idx) {
+                                                deleted = true;
+                                            }
+                                        }
+                                    },
+                                );
+                            } else {
+                                ui.allocate_space(Vec2::new(ui.available_width(), h));
+                            }
+                            y += h + ui.spacing().item_spacing.y;
+                        }
+                        if deleted {
+                            // Indices shifted; redraw the list from scratch.
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                ui.separator();
+                ui.weak(
+                    "Previews use a fixed light tint, so they never change with the FG colour.",
+                );
+            });
+        self.show_brush_library = open;
     }
 
     fn set_fg_rgb(&mut self, r: u8, g: u8, b: u8) {
@@ -2715,190 +5565,264 @@ impl CanvasForgeApp {
         self.fg[1] = g;
         self.fg[2] = b;
         self.brush.color = self.fg;
+        self.sync_picker_from_fg();
+    }
+
+    /// Set the RGB without touching the wheel's H/S/V. The wheel uses this for
+    /// its own drags: a colour that is white, black or grey cannot carry a hue,
+    /// so re-deriving the state would make the marker (and the ring) jump.
+    fn set_fg_rgb_keep_hsv(&mut self, r: u8, g: u8, b: u8) {
+        self.fg[0] = r;
+        self.fg[1] = g;
+        self.fg[2] = b;
+        self.brush.color = self.fg;
+    }
+
+    /// Re-derive the wheel's H/S/V from the foreground colour. Call this after
+    /// any colour change that did not come from the wheel (hex, RGB fields,
+    /// swatches, eyedropper, preset, FG/BG swap).
+    fn sync_picker_from_fg(&mut self) {
+        self.picker_hsv = rgb_to_hsv(self.fg[0], self.fg[1], self.fg[2]);
+    }
+
+    /// Push the current foreground to the front of the recent-colours list.
+    /// Called only when the pointer is up, so a wheel drag records its final
+    /// colour, not every intermediate one.
+    fn note_recent_color(&mut self) {
+        let c = [self.fg[0], self.fg[1], self.fg[2]];
+        push_recent_color(&mut self.recent_colors, c);
+    }
+
+    /// Clickable swatch chips: fixed defaults followed by recent colours.
+    fn swatch_row(&mut self, ui: &mut egui::Ui) {
+        let current = [self.fg[0], self.fg[1], self.fg[2]];
+        let mut picked: Option<[u8; 3]> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+            for c in DEFAULT_SWATCHES.iter().chain(self.recent_colors.iter()) {
+                if swatch_button(ui, *c, *c == current).clicked() {
+                    picked = Some(*c);
+                }
+            }
+        });
+        if let Some([r, g, b]) = picked {
+            self.set_fg_rgb(r, g, b);
+        }
     }
 
     fn color_model_tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for m in [ColorMode::Wheel, ColorMode::Square, ColorMode::Triangle] {
+            for m in [ColorMode::Square, ColorMode::Triangle] {
                 ui.selectable_value(&mut self.color_mode, m, m.name());
             }
         });
     }
 
-    fn color_wheel_ui(&mut self, ui: &mut egui::Ui) {
-        use crate::common::{hsv_to_rgb, rgb_to_hsv};
-        const S: f32 = 148.0;
-        if self.wheel_tex.is_none() {
-            self.wheel_tex = Some(ui.ctx().load_texture(
-                "color-wheel",
-                hue_wheel_image(S as u32),
+    /// Combined hue-ring + picker in one self-contained widget. The ring,
+    /// picker and markers are all drawn inside a single reserved rect, so
+    /// nothing can overlap the Value slider / HEX field below. The picker
+    /// is always half the ring's outer size.
+    fn color_picker_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::common::hsv_to_rgb;
+        // Fill the panel width: the wheel is the dominant control, so it tracks
+        // the sidebar instead of sitting in a fixed 220 px box. The floor keeps
+        // it usable when the panel is dragged down to its minimum.
+        let outer = ui.available_width().max(64.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(outer), egui::Sense::click_and_drag());
+        let c = rect.center();
+        let (h, s, v) = self.picker_hsv;
+        // The picker is pulled in to leave a real gutter between its corners
+        // and the annulus: corners land at ~0.62 of the radius, the ring
+        // starts at 0.79 (see hue_ring_image).
+        let pick = (outer * 0.44).max(22.0) as u32;
+        let bucket = h.round() as u32;
+        let square = matches!(self.color_mode, ColorMode::Square);
+
+        // Ring texture is size-dependent: rebuild when the sidebar changes
+        // width, quantized to 8 px so a live resize doesn't rebuild every frame.
+        let tex_px = ((outer.max(64.0) as u32) + 7) / 8 * 8;
+        if self.ring_tex.is_none() || self.ring_size != tex_px {
+            self.ring_tex = Some(ui.ctx().load_texture(
+                "hue-ring",
+                hue_ring_image(tex_px),
                 TextureOptions::NEAREST,
             ));
+            self.ring_size = tex_px;
         }
-        let (h, _s, v) = rgb_to_hsv(self.fg[0], self.fg[1], self.fg[2]);
-        let tex_id = self.wheel_tex.as_ref().unwrap().id();
-        let resp =
-            ui.add(egui::Image::new((tex_id, Vec2::splat(S))).sense(egui::Sense::click_and_drag()));
-        let center = resp.rect.center();
-        // Current-color dot in the middle.
-        ui.painter().circle_filled(
-            center,
-            S * 0.28,
-            Color32::from_rgb(self.fg[0], self.fg[1], self.fg[2]),
-        );
+        // Picker texture (per model + hue bucket + size).
+        let model = if square { 0 } else { 1 };
+        let rebuild = self
+            .sv_tex
+            .as_ref()
+            .map(|(m, hh, sz, _)| *m != model || *hh != bucket || *sz != pick)
+            .unwrap_or(true);
+        if rebuild {
+            let img = if square {
+                sv_square_image(pick, h)
+            } else {
+                sv_triangle_image(pick, h)
+            };
+            self.sv_tex = Some((
+                model,
+                bucket,
+                pick,
+                ui.ctx().load_texture("color-picker", img, TextureOptions::NEAREST),
+            ));
+        }
+        let ring_id = self.ring_tex.as_ref().unwrap().id();
+        let picker_id = self.sv_tex.as_ref().unwrap().3.id();
+        let uv = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::Vec2::splat(1.0));
+
+        // Ring.
+        ui.painter().image(ring_id, rect, uv, Color32::WHITE);
+        // Picker centered inside the ring.
+        let inner = egui::Rect::from_center_size(c, Vec2::splat(pick as f32));
+        ui.painter().image(picker_id, inner, uv, Color32::WHITE);
+
+        // Markers scale with the wheel so they stay visible on a wide sidebar.
+        let marker_r = (outer * 0.013).clamp(3.5, 7.0);
+        // Hue marker on the annulus midline (0.79..=1.0 -> 0.895).
+        let mid = outer * 0.5 * 0.895;
+        let a = h.to_radians();
+        let mp = c + Vec2::new(a.cos() * mid, a.sin() * mid);
         ui.painter()
-            .circle_stroke(center, S * 0.28, egui::Stroke::new(1.5, Color32::WHITE));
-        // Hue/sat marker.
-        let (hh, ss, _) = rgb_to_hsv(self.fg[0], self.fg[1], self.fg[2]);
-        let ang = hh.to_radians();
-        let rr = (0.60 + ss * 0.40) * S * 0.5;
-        let mp = center + Vec2::new(ang.cos() * rr, ang.sin() * rr);
+            .circle_filled(mp, marker_r, Color32::from_rgb(self.fg[0], self.fg[1], self.fg[2]));
         ui.painter()
-            .circle_stroke(mp, 5.0, egui::Stroke::new(2.0, Color32::WHITE));
-        ui.painter()
-            .circle_stroke(mp, 6.5, egui::Stroke::new(1.0, Color32::BLACK));
-        if resp.clicked() || resp.dragged() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                let dx = p.x - center.x;
-                let dy = p.y - center.y;
-                let r = (dx * dx + dy * dy).sqrt() / (S * 0.5);
-                if (0.55..=1.05).contains(&r) {
+            .circle_stroke(mp, marker_r, egui::Stroke::new(1.5, Color32::WHITE));
+
+        // Picker marker.
+        if square {
+            let mkr = inner.min + Vec2::new(s * pick as f32, (1.0 - v) * pick as f32);
+            ui.painter()
+                .circle_stroke(mkr, marker_r, egui::Stroke::new(1.5, Color32::WHITE));
+            ui.painter()
+                .circle_stroke(mkr, marker_r + 1.0, egui::Stroke::new(1.0, Color32::BLACK));
+        } else {
+            // Same weights the triangle image uses: hue * s*v, white * (1-s)*v,
+            // black * (1-v). Feeding the marker from the picker state (not the
+            // RGB) keeps it under the pointer even at pure white or black.
+            let (hh, ww) = (s * v, (1.0 - s) * v);
+            let (tx, ty, lx, ly, rx, ry) = tri_verts(pick);
+            let mxp = inner.min.x + (hh * tx + ww * lx + (1.0 - hh - ww) * rx);
+            let myp = inner.min.y + (hh * ty + ww * ly + (1.0 - hh - ww) * ry);
+            let mkr = egui::pos2(mxp, myp);
+            ui.painter()
+                .circle_stroke(mkr, marker_r, egui::Stroke::new(1.5, Color32::WHITE));
+            ui.painter()
+                .circle_stroke(mkr, marker_r + 1.0, egui::Stroke::new(1.0, Color32::BLACK));
+        }
+
+        // Input: ring sets hue, picker sets S/V (square) or H/S (triangle).
+        // The zone is latched at the PRESS POINT and held until the button is
+        // released. egui only reports drag_started() once the pointer has
+        // travelled past its drag threshold, so classifying there read a
+        // position that had already drifted — with the picker close to the
+        // annulus, a drag that began inside the square could silently switch
+        // to the hue ring mid-stroke.
+        // Read raw pointer state instead of this widget's own drag: the
+        // enclosing ScrollArea can take the gesture away mid-stroke (egui
+        // turns drag-to-scroll on whenever a touch screen / pen display is
+        // reported), and egui's drag threshold makes `drag_started()` arrive
+        // after the pointer has already moved. Either one made the ring
+        // intermittently do nothing. A press that starts inside the wheel
+        // keeps controlling it until the button comes up.
+        let (down, origin, cur) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.interact_pos(),
+            )
+        });
+        if !down {
+            self.color_drag_zone = None;
+        } else if self.color_drag_zone.is_none() {
+            // `press_origin` is where the button actually went down, not where
+            // the pointer had drifted to by the time this frame runs. A press
+            // that lands on a menu or popup (a foreground layer) is not ours.
+            if let Some(o) = origin {
+                let ctx = ui.ctx();
+                let own_layer = ctx.layer_id_at(o) == Some(ui.layer_id());
+                if rect.contains(o) && own_layer && !ctx.any_popup_open() {
+                    self.color_drag_zone = Some(color_zone_at(o, c, outer));
+                }
+            }
+        }
+        let zone = if down {
+            self.color_drag_zone
+        } else if resp.clicked() {
+            // A click can complete within a single frame; classify where it
+            // was released.
+            resp.interact_pointer_pos().map(|p| color_zone_at(p, c, outer))
+        } else {
+            None
+        };
+        let press_pos = if down { cur } else { resp.interact_pointer_pos() };
+        if let (Some(zone), Some(p)) = (zone, press_pos) {
+            match zone {
+                ColorZone::Ring => {
+                    let dx = p.x - c.x;
+                    let dy = p.y - c.y;
                     let mut hue = dy.atan2(dx).to_degrees();
                     if hue < 0.0 {
                         hue += 360.0;
                     }
-                    let sat = ((r - 0.60) / 0.40).clamp(0.0, 1.0);
-                    let [nr, ng, nb] = hsv_to_rgb(hue, sat, v);
-                    self.set_fg_rgb(nr, ng, nb);
+                    // Keep the wheel's own hue: at s=0 or v=0 the RGB cannot
+                    // carry it, so re-deriving it made the ring look dead and
+                    // snapped the marker back to red.
+                    self.picker_hsv.0 = hue;
+                    let [nr, ng, nb] = hsv_to_rgb(hue, self.picker_hsv.1, self.picker_hsv.2);
+                    self.set_fg_rgb_keep_hsv(nr, ng, nb);
+                }
+                ColorZone::Picker => {
+                    let nx = ((p.x - inner.min.x) / pick as f32).clamp(0.0, 1.0);
+                    let ny = ((p.y - inner.min.y) / pick as f32).clamp(0.0, 1.0);
+                    if square {
+                        self.picker_hsv = (h, nx, 1.0 - ny);
+                        let [nr, ng, nb] = hsv_to_rgb(h, nx, 1.0 - ny);
+                        self.set_fg_rgb_keep_hsv(nr, ng, nb);
+                    } else if let Some((wh, ww2, _)) =
+                        tri_bary(p.x - inner.min.x, p.y - inner.min.y, pick)
+                    {
+                        let hc = hsv_to_rgb(h, 1.0, 1.0);
+                        let rr =
+                            (wh * hc[0] as f32 + ww2 * 255.0).round().clamp(0.0, 255.0) as u8;
+                        let gg =
+                            (wh * hc[1] as f32 + ww2 * 255.0).round().clamp(0.0, 255.0) as u8;
+                        let bb =
+                            (wh * hc[2] as f32 + ww2 * 255.0).round().clamp(0.0, 255.0) as u8;
+                        // The image is hue/(white)/(black) barycentric, so the
+                        // equivalent S/V is exactly recoverable from the weights.
+                        let sum = wh + ww2;
+                        self.picker_hsv = if sum > 1e-6 {
+                            (h, wh / sum, sum)
+                        } else {
+                            (h, 0.0, 0.0)
+                        };
+                        self.set_fg_rgb_keep_hsv(rr, gg, bb);
+                    }
                 }
             }
         }
-        let _ = h;
+        // Value slider right below the picker.
         ui.horizontal(|ui| {
             ui.label("Value");
             let mut vv = v;
             if ui.add(egui::Slider::new(&mut vv, 0.0..=1.0)).changed() {
-                let (hh2, ss2, _) = rgb_to_hsv(self.fg[0], self.fg[1], self.fg[2]);
-                let [nr, ng, nb] = hsv_to_rgb(hh2, ss2, vv);
-                self.set_fg_rgb(nr, ng, nb);
+                self.picker_hsv.2 = vv;
+                let [nr, ng, nb] = hsv_to_rgb(self.picker_hsv.0, self.picker_hsv.1, vv);
+                self.set_fg_rgb_keep_hsv(nr, ng, nb);
             }
         });
-    }
-
-    fn color_square_ui(&mut self, ui: &mut egui::Ui) {
-        use crate::common::{hsv_to_rgb, rgb_to_hsv};
-        const S: u32 = 148;
-        let (h, s, v) = rgb_to_hsv(self.fg[0], self.fg[1], self.fg[2]);
-        ui.horizontal(|ui| {
-            ui.label("Hue");
-            let mut hh = h;
-            if ui.add(egui::Slider::new(&mut hh, 0.0..=360.0)).changed() {
-                let [nr, ng, nb] = hsv_to_rgb(hh, s, v);
-                self.set_fg_rgb(nr, ng, nb);
-            }
-        });
-        let bucket = h.round() as u32;
-        let rebuild = self
-            .sv_tex
-            .as_ref()
-            .map(|(m, hh, _)| *m != 0 || *hh != bucket)
-            .unwrap_or(true);
-        if rebuild {
-            self.sv_tex = Some((
-                0,
-                bucket,
-                ui.ctx().load_texture(
-                    "color-square",
-                    sv_square_image(S, h),
-                    TextureOptions::NEAREST,
-                ),
-            ));
-        }
-        let tex_id = self.sv_tex.as_ref().unwrap().2.id();
-        let resp = ui.add(
-            egui::Image::new((tex_id, Vec2::splat(S as f32))).sense(egui::Sense::click_and_drag()),
-        );
-        let marker = resp.rect.min + Vec2::new(s * S as f32, (1.0 - v) * S as f32);
-        ui.painter()
-            .circle_stroke(marker, 5.0, egui::Stroke::new(2.0, Color32::WHITE));
-        ui.painter()
-            .circle_stroke(marker, 6.5, egui::Stroke::new(1.0, Color32::BLACK));
-        if resp.clicked() || resp.dragged() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                let ns = ((p.x - resp.rect.min.x) / S as f32).clamp(0.0, 1.0);
-                let nv = (1.0 - (p.y - resp.rect.min.y) / S as f32).clamp(0.0, 1.0);
-                let [nr, ng, nb] = hsv_to_rgb(h, ns, nv);
-                self.set_fg_rgb(nr, ng, nb);
-            }
-        }
-    }
-
-    fn color_triangle_ui(&mut self, ui: &mut egui::Ui) {
-        use crate::common::{hsv_to_rgb, rgb_to_hsv};
-        const S: u32 = 148;
-        let (h, _, _) = rgb_to_hsv(self.fg[0], self.fg[1], self.fg[2]);
-        ui.horizontal(|ui| {
-            ui.label("Hue");
-            let mut hh = h;
-            if ui.add(egui::Slider::new(&mut hh, 0.0..=360.0)).changed() {
-                let (_, s2, v2) = rgb_to_hsv(self.fg[0], self.fg[1], self.fg[2]);
-                let [nr, ng, nb] = hsv_to_rgb(hh, s2, v2);
-                self.set_fg_rgb(nr, ng, nb);
-            }
-        });
-        let bucket = h.round() as u32;
-        let rebuild = self
-            .sv_tex
-            .as_ref()
-            .map(|(m, hh, _)| *m != 1 || *hh != bucket)
-            .unwrap_or(true);
-        if rebuild {
-            self.sv_tex = Some((
-                1,
-                bucket,
-                ui.ctx().load_texture(
-                    "color-triangle",
-                    sv_triangle_image(S, h),
-                    TextureOptions::NEAREST,
-                ),
-            ));
-        }
-        let tex_id = self.sv_tex.as_ref().unwrap().2.id();
-        let resp = ui.add(
-            egui::Image::new((tex_id, Vec2::splat(S as f32))).sense(egui::Sense::click_and_drag()),
-        );
-        // Marker: invert barycentric (h = chroma, w = min channel).
-        let (r, g, b) = (self.fg[0], self.fg[1], self.fg[2]);
-        let mx = r.max(g).max(b) as f32 / 255.0;
-        let mn = r.min(g).min(b) as f32 / 255.0;
-        let (hh, ww) = (mx - mn, mn);
-        let (tx, ty, lx, ly, rx, ry) = tri_verts(S);
-        let mxp = resp.rect.min.x + (hh * tx + ww * lx + (1.0 - hh - ww) * rx);
-        let myp = resp.rect.min.y + (hh * ty + ww * ly + (1.0 - hh - ww) * ry);
-        let mp = egui::pos2(mxp, myp);
-        ui.painter()
-            .circle_stroke(mp, 5.0, egui::Stroke::new(2.0, Color32::WHITE));
-        ui.painter()
-            .circle_stroke(mp, 6.5, egui::Stroke::new(1.0, Color32::BLACK));
-        if resp.clicked() || resp.dragged() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                let lx = p.x - resp.rect.min.x;
-                let ly = p.y - resp.rect.min.y;
-                if let Some((wh, ww2, _)) = tri_bary(lx, ly, S) {
-                    let hc = hsv_to_rgb(h, 1.0, 1.0);
-                    let rr = (wh * hc[0] as f32 + ww2 * 255.0).round().clamp(0.0, 255.0) as u8;
-                    let gg = (wh * hc[1] as f32 + ww2 * 255.0).round().clamp(0.0, 255.0) as u8;
-                    let bb = (wh * hc[2] as f32 + ww2 * 255.0).round().clamp(0.0, 255.0) as u8;
-                    self.set_fg_rgb(rr, gg, bb);
-                }
-            }
+        self.swatch_row(ui);
+        if !down {
+            self.note_recent_color();
         }
     }
 
     /// Stabilizer: smoothing for shaky strokes, Off/Low/Med/High + slider.
     fn stabilizer_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("Stabilizer");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (name, v) in [("Off", 0.0), ("Low", 0.2), ("Med", 0.45), ("High", 0.7)] {
                 let sel = (self.brush.stabilizer - v).abs() < 0.03;
                 if ui.selectable_label(sel, name).clicked() {
@@ -2917,22 +5841,217 @@ impl CanvasForgeApp {
         }
     }
 
-    fn right_panels(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Color")
-            .default_open(false)
-            .show(ui, |ui| {
+    /// Right-click menu for a layer row: the controls that would clutter the
+    /// row itself (blend, opacity, order, rename, delete) live here.
+    fn layer_context_menu(&mut self, ui: &mut egui::Ui, idx: usize) {
+        if idx >= self.doc.layers.len() {
+            return;
+        }
+        let id = self.doc.layers[idx].id;
+
+        ui.label(egui::RichText::new("Blend").strong());
+        let mut blend = self.doc.layers[idx].blend;
+        egui::ComboBox::from_id_salt(("ctx_blend", id))
+            .selected_text(blend.name())
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for b in BlendMode::all() {
+                    ui.selectable_value(&mut blend, *b, b.name());
+                }
+            });
+        if blend != self.doc.layers[idx].blend {
+            self.commit_transform();
+            let _ = self.history.transact("Blend mode", &mut self.doc, |d| {
+                let i = d.find_layer(id).unwrap_or(idx);
+                d.layers[i].blend = blend;
+                d.mark_dirty();
+                Ok(())
+            });
+            self.mark_composite_dirty();
+        }
+
+        ui.label(egui::RichText::new("Opacity").strong());
+        let mut op = self.doc.layers[idx].opacity;
+        let r = ui.add(
+            egui::Slider::new(&mut op, 0.0..=1.0)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+        );
+        // One undo entry per gesture: snapshot when the slider is first
+        // touched, push when the button comes back up. Pushing per tick would
+        // clone the whole document dozens of times per drag.
+        if (r.drag_started() || r.clicked()) && self.pending_undo_doc.is_none() {
+            self.commit_transform();
+            self.pending_undo_doc = Some(("Layer opacity", self.doc.clone()));
+        }
+        if r.changed() {
+            let i = self.doc.find_layer(id).unwrap_or(idx);
+            self.doc.layers[i].opacity = op;
+            self.doc.mark_dirty();
+            self.mark_composite_dirty();
+        }
+        if r.drag_stopped() || r.clicked() {
+            if let Some((label, before)) = self.pending_undo_doc.take() {
+                let after = self.doc.clone();
+                self.history.push_structure(label, &before, &after);
+            }
+        }
+
+        ui.separator();
+        if ui.button("Duplicate").clicked() {
+            self.commit_transform();
+            let _ = self.history.transact("Duplicate layer", &mut self.doc, |d| {
+                d.duplicate_layer(idx).map(|_| ())
+            });
+            self.mark_composite_dirty();
+        }
+        if ui.button("Merge down").clicked() {
+            self.commit_transform();
+            match self
+                .history
+                .transact("Merge down", &mut self.doc, |d| d.merge_down(idx))
+            {
+                Ok(()) => {}
+                Err(e) => self.status = e.to_string(),
+            }
+            self.texture = None;
+            self.mark_composite_dirty();
+        }
+        ui.separator();
+        if ui.button("Raise").clicked() {
+            if idx + 1 < self.doc.layers.len() {
+                self.commit_transform();
+                let _ = self.history.transact("Raise layer", &mut self.doc, |d| {
+                    d.move_layer(idx, idx + 1)
+                });
+                self.mark_composite_dirty();
+            }
+        }
+        if ui.button("Lower").clicked() {
+            if idx > 0 {
+                self.commit_transform();
+                let _ = self.history.transact("Lower layer", &mut self.doc, |d| {
+                    d.move_layer(idx, idx - 1)
+                });
+                self.mark_composite_dirty();
+            }
+        }
+        ui.separator();
+        let is_group = self.doc.layers[idx].is_group;
+        let in_group = self.doc.layers[idx].parent.is_some();
+        if is_group {
+            if ui.button("Ungroup").clicked() {
+                self.layer_edit("Ungroup", |d| d.ungroup(idx));
+            }
+        } else if in_group {
+            if ui.button("Remove from group").clicked() {
+                self.layer_edit("Remove from group", |d| d.move_out_of_group(idx));
+            }
+        } else {
+            if ui.button("New group").clicked() {
+                self.layer_edit("New group", |d| d.new_group(idx).map(|_| ()));
+            }
+            let above = self.doc.layers.get(idx + 1).filter(|l| l.is_group).map(|l| (l.id, l.name.clone()));
+            if let Some((marker_id, name)) = above {
+                if ui.button(format!("Add to group “{name}”")).clicked() {
+                    self.layer_edit("Add to group", |d| d.move_into_group(idx, marker_id));
+                }
+            }
+        }
+
+        ui.menu_button("Mask", |ui| {
+            let has_mask = self.doc.layers[idx].mask.is_some();
+            if !has_mask {
+                if ui.button("Add (reveal all)").clicked() {
+                    let n = self.doc.width as usize * self.doc.height as usize;
+                    self.layer_edit("Add mask", |d| d.set_mask(idx, vec![255u8; n]));
+                }
+                let sel = self.selection_mask();
                 if ui
-                    .color_edit_button_srgba_unmultiplied(&mut self.fg)
-                    .changed()
+                    .add_enabled(sel.is_some(), egui::Button::new("Add from selection"))
+                    .clicked()
                 {
-                    self.brush.color = self.fg;
+                    if let Some(m) = sel {
+                        self.layer_edit("Add mask from selection", |d| d.set_mask(idx, m));
+                    }
                 }
+                return;
+            }
+            let mut enabled = self.doc.layers[idx].mask_enabled;
+            if ui.checkbox(&mut enabled, "Enabled").changed() {
+                self.layer_edit("Mask enabled", |d| d.set_mask_enabled(idx, enabled));
+            }
+            if ui.button("Invert").clicked() {
+                self.layer_edit("Invert mask", |d| d.invert_mask(idx));
+            }
+            if ui
+                .add_enabled(!is_group, egui::Button::new("Apply (bake into pixels)"))
+                .clicked()
+            {
+                self.layer_edit("Apply mask", |d| d.apply_mask(idx));
+            }
+            if ui.button("Remove").clicked() {
+                self.layer_edit("Remove mask", |d| d.remove_mask(idx));
+            }
+        });
+        let can_clip = self.doc.can_clip_to_below(idx);
+        let mut clip = self.doc.layers[idx].clip_to_below;
+        if ui
+            .add_enabled(can_clip || clip, egui::Checkbox::new(&mut clip, "Clip to layer below"))
+            .on_disabled_hover_text(
+                "Needs a plain layer directly beneath it (not a group, and in the same group).",
+            )
+            .changed()
+        {
+            self.layer_edit("Clip to layer below", |d| d.set_clip_to_below(idx, clip));
+        }
+        ui.separator();
+        if ui.button("Rename…").clicked() {
+            self.rename_target = Some(idx);
+        }
+        if ui.button("Delete").clicked() {
+            self.commit_transform();
+            match self.history.transact("Delete layer", &mut self.doc, |d| {
+                d.remove_layer(idx).map(|_| ())
+            }) {
+                Ok(()) => {}
+                Err(e) => self.status = e.to_string(),
+            }
+            self.mark_composite_dirty();
+        }
+    }
+
+    fn right_panels(&mut self, ui: &mut egui::Ui) {
+        // Split the sidebar by hand: colour controls scroll on top, layers fill
+        // the bottom with the action bar pinned to the panel's very edge. A
+        // nested resizable Panel kept stealing the whole height, so this is a
+        // plain measured split instead.
+        let avail_h = ui.available_height();
+        let dock_h = (avail_h * 0.38).clamp(150.0, 360.0);
+        let hist_h = (avail_h * 0.22).clamp(120.0, 220.0);
+        let top_h = (avail_h - dock_h - hist_h - 12.0).max(60.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("right_scroll")
+            .max_height(top_h)
+            // Never let a drag on the wheel/sliders scroll the panel: egui
+            // enables drag-to-scroll whenever a touch screen is detected, and
+            // pen displays report one — that stole hue-ring drags mid-gesture.
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: egui::scroll_area::DragScroll::Never,
+                ..Default::default()
+            })
+            .show(ui, |ui| {
+        ui.heading("Color");
+        ui.separator();
+        if ui
+            .color_edit_button_srgba_unmultiplied(&mut self.fg)
+            .changed()
+        {
+            self.brush.color = self.fg;
+            self.sync_picker_from_fg();
+        }
                 self.color_model_tabs(ui);
-                match self.color_mode {
-                    ColorMode::Wheel => self.color_wheel_ui(ui),
-                    ColorMode::Square => self.color_square_ui(ui),
-                    ColorMode::Triangle => self.color_triangle_ui(ui),
-                }
+                self.color_picker_ui(ui);
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("HEX");
@@ -2943,6 +6062,7 @@ impl CanvasForgeApp {
                             self.fg[1] = g;
                             self.fg[2] = b;
                             self.brush.color = self.fg;
+                            self.sync_picker_from_fg();
                         }
                     }
                 });
@@ -2961,6 +6081,7 @@ impl CanvasForgeApp {
                         self.fg[1] = g;
                         self.fg[2] = b;
                         self.brush.color = self.fg;
+                        self.sync_picker_from_fg();
                     }
                 });
                 ui.horizontal(|ui| {
@@ -2968,34 +6089,167 @@ impl CanvasForgeApp {
                     ui.add(egui::Slider::new(&mut self.fg[3], 0..=255));
                 });
             });
+        ui.separator();
+        ui.add_space(2.0);
+        self.history_panel(ui, hist_h);
+        ui.separator();
+        ui.add_space(2.0);
+        self.layers_panel(ui);
+    }
 
-        egui::CollapsingHeader::new("Layers")
-            .default_open(true)
+    /// Undo history list, Photoshop-style: the original state on top, each
+    /// applied step below it, then the undone steps greyed out. Clicking a row
+    /// jumps to that state by undoing or redoing the steps in between.
+    fn history_panel(&mut self, ui: &mut egui::Ui, panel_h: f32) {
+        let labels: Vec<String> = self
+            .history
+            .undo_labels()
+            .into_iter()
+            .chain(self.history.redo_labels())
+            .map(String::from)
+            .collect();
+        let cur = self.history.len();
+        let total = labels.len();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("History").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(format!(
+                    "{:.1} MB",
+                    self.history.memory_bytes() as f32 / 1_048_576.0
+                ));
+            });
+        });
+        let bar_h = 34.0;
+        let list_h = (panel_h - 26.0 - bar_h - 8.0).max(40.0);
+        let mut jump: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("history_scroll")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: egui::scroll_area::DragScroll::Never,
+                ..Default::default()
+            })
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.small_button("+ Add").clicked() {
-                        let before = self.doc.clone();
-                        self.doc.add_layer(None);
-                        let after = self.doc.clone();
-                        self.history.push_structure("Add layer", &before, &after);
-                        self.mark_composite_dirty();
-                    }
-                    if ui.small_button("Del").clicked() {
-                        let idx = self.doc.active;
-                        match self.history.transact("Delete layer", &mut self.doc, |d| {
-                            d.remove_layer(idx).map(|_| ())
-                        }) {
-                            Ok(()) => {}
-                            Err(e) => self.status = e.to_string(),
-                        }
-                        self.mark_composite_dirty();
-                    }
-                    ui.weak("right-click a layer for more · drag to reorder");
+                // Bring the current position into view when it moves.
+                let key = egui::Id::new("history_cur_pos");
+                let moved = ui.ctx().data_mut(|d| {
+                    let prev = d.get_temp::<usize>(key);
+                    d.insert_temp(key, cur);
+                    prev != Some(cur)
                 });
-                ui.separator();
-                // Drop thumbnails of deleted layers.
+                let w = ui.available_width();
+                for j in 0..=total {
+                    let applied = j <= cur;
+                    let is_cur = j == cur;
+                    let text = if j == 0 { "Original" } else { labels[j - 1].as_str() };
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(w, 22.0), egui::Sense::click());
+                    if is_cur {
+                        ui.painter()
+                            .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                    }
+                    let color = if is_cur {
+                        ui.visuals().selection.stroke.color
+                    } else if applied {
+                        ui.visuals().text_color()
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    let mut text_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect.shrink2(Vec2::new(5.0, 1.0)))
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    text_ui.add(
+                        egui::Label::new(egui::RichText::new(text).color(color))
+                            .truncate()
+                            .selectable(false)
+                            .sense(egui::Sense::hover()),
+                    );
+                    if is_cur && moved {
+                        resp.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if resp.clicked() && !is_cur {
+                        jump = Some(j);
+                    }
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(self.history.can_undo(), |ui| {
+                if ui.button("Undo").clicked() {
+                    self.undo();
+                }
+            });
+            ui.add_enabled_ui(self.history.can_redo(), |ui| {
+                if ui.button("Redo").clicked() {
+                    self.redo();
+                }
+            });
+        });
+        if let Some(j) = jump {
+            if j < cur {
+                for _ in 0..(cur - j) {
+                    self.undo();
+                }
+            } else {
+                for _ in 0..(j - cur) {
+                    self.redo();
+                }
+            }
+        }
+    }
+
+    /// Layers dock: the rows fill the height and the action buttons sit at the
+    /// very bottom, Photoshop-style. Lives outside the sidebar's scroll area so
+    /// it stays put while the colour controls scroll above it.
+    fn layers_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Layers").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(format!("{}", self.doc.layers.len()));
+            });
+        });
+        // Reserve the action bar, then let the rows take the remaining height.
+        let bar_h = 34.0;
+        let list_h = (ui.available_height() - bar_h - 8.0).max(48.0);
+        let mut row_rects = vec![egui::Rect::NOTHING; self.doc.layers.len()];
+        egui::ScrollArea::vertical()
+            .id_salt("layers_scroll")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: egui::scroll_area::DragScroll::Never,
+                ..Default::default()
+            })
+            .show(ui, |ui| {
+                if self.layer_drag.is_some() {
+                    // Keep the list scrolling while a dragged layer is near an edge.
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    ui.ctx().request_repaint();
+                    if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+                        let clip = ui.clip_rect();
+                        if p.y < clip.top() + 28.0 {
+                            ui.scroll_with_delta(Vec2::new(0.0, 10.0));
+                        } else if p.y > clip.bottom() - 28.0 {
+                            ui.scroll_with_delta(Vec2::new(0.0, -10.0));
+                        }
+                    }
+                }
+                // Drop thumbnails of deleted layers (and masks that were removed).
                 let live: Vec<Uuid> = self.doc.layers.iter().map(|l| l.id).collect();
                 self.thumbs.retain(|id, _| live.contains(id));
+                let masked: Vec<Uuid> = self
+                    .doc
+                    .layers
+                    .iter()
+                    .filter(|l| l.mask.is_some())
+                    .map(|l| l.id)
+                    .collect();
+                self.mask_thumbs.retain(|id, _| masked.contains(id));
                 let order: Vec<usize> = (0..self.doc.layers.len()).rev().collect();
                 for idx in order {
                     let is_active = idx == self.doc.active;
@@ -3005,6 +6259,15 @@ impl CanvasForgeApp {
                         (l.id, l.gen, l.name.clone(), l.visible, l.opacity, l.blend)
                     };
                     // Refresh cached thumbnail when the layer changed.
+                    let (is_group, in_group, has_mask, members) = {
+                        let l = &self.doc.layers[idx];
+                        let members = if l.is_group {
+                            self.doc.layers.iter().filter(|m| m.parent == Some(l.id)).count()
+                        } else {
+                            0
+                        };
+                        (l.is_group, l.parent.is_some(), l.mask.is_some(), members)
+                    };
                     let rebuild = self.thumbs.get(&id).map(|e| e.gen != gen).unwrap_or(true);
                     if rebuild {
                         let img =
@@ -3017,147 +6280,240 @@ impl CanvasForgeApp {
                         );
                         self.thumbs.insert(id, ThumbEntry { gen, tex, size });
                     }
+                    let mask_rebuild =
+                        has_mask && self.mask_thumbs.get(&id).map(|e| e.gen != gen).unwrap_or(true);
+                    if mask_rebuild {
+                        if let Some(mask) = self.doc.layers[idx].mask.as_deref() {
+                            let img = mask_thumbnail(mask, self.doc.width, self.doc.height);
+                            let size = Vec2::new(img.width() as f32, img.height() as f32);
+                            let tex = ui.ctx().load_texture(
+                                format!("mask-thumb-{id}"),
+                                img,
+                                TextureOptions::NEAREST,
+                            );
+                            self.mask_thumbs.insert(id, ThumbEntry { gen, tex, size });
+                        }
+                    }
+                    let mask_tex = if has_mask {
+                        self.mask_thumbs.get(&id).map(|e| (e.tex.id(), e.size))
+                    } else {
+                        None
+                    };
                     let (tex_id, tex_size) = {
                         let e = &self.thumbs[&id];
                         (e.tex.id(), e.size)
                     };
-                    let row = ui.dnd_drag_source(egui::Id::new(("layer-row", id)), id, |ui| {
-                        let mut row_clicked = false;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
-                            if ui
-                                .image((tex_id, tex_size))
-                                .on_hover_text("Click to make active · drag to reorder")
-                                .clicked()
-                            {
-                                row_clicked = true;
+                    // One fixed-height row per layer, Photoshop-style. The row
+                    // background is allocated FIRST so every control inside it
+                    // stays on top for clicks and right-clicks: a full-row
+                    // overlay allocated afterwards swallows them (that is what
+                    // broke selection back when this used a dnd_drag_source).
+                    let (row_rect, row_bg) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 44.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let row_fill = if is_active {
+                        Color32::from_rgb(0, 114, 188) // selection blue
+                    } else if ui.rect_contains_pointer(row_rect) {
+                        Color32::from_white_alpha(10)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(row_rect, 3.0, row_fill);
+                    row_rects[idx] = row_rect;
+
+                    let mut row_clicked = row_bg.clicked();
+                    let mut begin_drag = row_bg.drag_started();
+                    let mut menu_targets = vec![row_bg.clone()];
+                    let inner_rect = row_rect.shrink2(Vec2::new(4.0, 4.0));
+                    let mut row_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(inner_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    row_ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+
+                    // Members are indented under their group marker.
+                    if in_group {
+                        row_ui.add_space(14.0);
+                    }
+                    // Thumbnail over a transparency checker. A group marker
+                    // has no pixels of its own, so it gets a flat tile.
+                    let thumb_side = inner_rect.height();
+                    let (thumb_rect, thumb) = row_ui
+                        .allocate_exact_size(Vec2::splat(thumb_side), egui::Sense::click_and_drag());
+                    if is_group {
+                        row_ui.painter().rect_filled(thumb_rect, 1.0, Color32::from_gray(60));
+                    } else {
+                        paint_checker(&row_ui, thumb_rect, 5.0);
+                        let fit = fit_size(Vec2::splat(thumb_side - 2.0), tex_size);
+                        row_ui.painter().image(
+                            tex_id,
+                            egui::Rect::from_center_size(thumb_rect.center(), fit),
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    row_ui.painter().rect_stroke(
+                        thumb_rect,
+                        1.0,
+                        egui::Stroke::new(1.0, Color32::from_gray(70)),
+                        egui::StrokeKind::Middle,
+                    );
+                    let thumb = thumb.on_hover_text("Click to make active · drag to reorder");
+                    begin_drag |= thumb.drag_started();
+                    if thumb.clicked() {
+                        row_clicked = true;
+                    }
+                    menu_targets.push(thumb);
+
+                    // Mask thumbnail beside the pixel thumbnail (Photoshop-style).
+                    // Clicking it toggles paint-on-mask for this layer.
+                    if let Some((mtex, msize)) = mask_tex {
+                        let mask_side = thumb_side * 0.75;
+                        let (mrect, mresp) = row_ui
+                            .allocate_exact_size(Vec2::splat(mask_side), egui::Sense::click());
+                        let mask_on = is_active && self.mask_edit;
+                        let can_paint = self.tool.brush_tool().is_some();
+                        row_ui.painter().rect_filled(mrect, 1.0, Color32::from_gray(30));
+                        let fit = fit_size(Vec2::splat(mask_side - 2.0), msize);
+                        row_ui.painter().image(
+                            mtex,
+                            egui::Rect::from_center_size(mrect.center(), fit),
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        let stroke = if mask_on {
+                            egui::Stroke::new(2.0, Color32::WHITE)
+                        } else {
+                            egui::Stroke::new(1.0, Color32::from_gray(70))
+                        };
+                        row_ui
+                            .painter()
+                            .rect_stroke(mrect, 1.0, stroke, egui::StrokeKind::Middle);
+                        let hint = if can_paint {
+                            "Click to paint on the mask (white reveals, black hides)"
+                        } else {
+                            "Select a brush, pencil or eraser to paint on the mask."
+                        };
+                        let mresp = mresp.on_hover_text(hint);
+                        if mresp.clicked() {
+                            if can_paint {
+                                self.doc.active = idx;
+                                self.mask_edit = !mask_on;
+                                self.status = if self.mask_edit {
+                                    "Painting on mask: white reveals, black hides, eraser reveals.".into()
+                                } else {
+                                    "Painting on pixels.".into()
+                                };
+                            } else {
+                                self.status = "Select a brush, pencil or eraser to paint on the mask.".into();
                             }
-                            ui.vertical(|ui| {
-                                if ui
-                                    .selectable_label(is_active, name.clone())
-                                    .on_hover_text("Click to make active · drag to reorder")
-                                    .clicked()
-                                {
-                                    row_clicked = true;
-                                }
-                                ui.weak(format!(
-                                    "{} · {}%",
-                                    blend.name(),
-                                    (opacity * 100.0).round() as u32
-                                ));
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let mut vis = visible;
-                                    if ui
-                                        .checkbox(&mut vis, "")
-                                        .on_hover_text("Toggle visibility")
-                                        .changed()
-                                    {
-                                        let _ = self.history.transact(
-                                            "Toggle visibility",
-                                            &mut self.doc,
-                                            |d| {
-                                                let i = d.find_layer(id).unwrap();
-                                                d.layers[i].visible = vis;
-                                                d.mark_dirty();
-                                                Ok(())
-                                            },
-                                        );
-                                        self.mark_composite_dirty();
-                                    }
+                        }
+                        menu_targets.push(mresp);
+                    }
+
+                    // Name, and under it the kind — or the blend/opacity when
+                    // they differ from the default.
+                    let name_text = if is_active {
+                        egui::RichText::new(name.clone())
+                            .strong()
+                            .color(Color32::WHITE)
+                    } else {
+                        egui::RichText::new(name.clone()).strong()
+                    };
+                    let base = if is_group {
+                        format!("Group · {members} layer{}", if members == 1 { "" } else { "s" })
+                    } else if (opacity - 1.0).abs() < 0.005 && blend == BlendMode::Normal {
+                        "Image".to_string()
+                    } else {
+                        format!("{} · {}%", blend.name(), (opacity * 100.0).round() as u32)
+                    };
+                    let subtitle = if has_mask { format!("{base} · mask") } else { base };
+                    let subtitle_text = egui::RichText::new(subtitle).italics().size(11.0);
+                    let subtitle_text = if is_active {
+                        subtitle_text.color(Color32::from_white_alpha(210))
+                    } else {
+                        subtitle_text.color(ui.visuals().weak_text_color())
+                    };
+                    row_ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let name_resp = ui.add(
+                            egui::Label::new(name_text)
+                                .selectable(false)
+                                .sense(egui::Sense::click_and_drag()),
+                        );
+                        if name_resp.clicked() {
+                            row_clicked = true;
+                        }
+                        begin_drag |= name_resp.drag_started();
+                        let sub_resp = ui.add(
+                            egui::Label::new(subtitle_text)
+                                .selectable(false)
+                                .sense(egui::Sense::click_and_drag()),
+                        );
+                        if sub_resp.clicked() {
+                            row_clicked = true;
+                        }
+                        begin_drag |= sub_resp.drag_started();
+                        menu_targets.push(name_resp);
+                        menu_targets.push(sub_resp);
+                    });
+
+                    // Eye button at the right edge, like the mock.
+                    row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let tint = if visible {
+                            Color32::from_gray(210)
+                        } else {
+                            Color32::from_gray(120)
+                        };
+                        if icon_button(
+                            ui,
+                            eye_icon(visible),
+                            tint,
+                            if visible {
+                                "Layer shown — click to hide"
+                            } else {
+                                "Layer hidden — click to show"
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.commit_transform();
+                            let vis = !visible;
+                            let _ = self.history.transact(
+                                "Toggle visibility",
+                                &mut self.doc,
+                                |d| {
+                                    let i = d.find_layer(id).unwrap();
+                                    d.layers[i].visible = vis;
+                                    d.mark_dirty();
+                                    Ok(())
                                 },
                             );
-                        });
-                        row_clicked
+                            self.mark_composite_dirty();
+                        }
                     });
-                    if row.inner {
+
+                    if row_clicked {
+                        self.doc.active = idx;
+                        self.mask_edit = false;
+                    }
+                    if begin_drag {
+                        self.layer_drag = Some(id);
                         self.doc.active = idx;
                     }
-                    // Drop a dragged layer onto this row to move it here.
-                    if let Some(dragged) = row.response.dnd_release_payload::<Uuid>() {
-                        let dragged = *dragged;
-                        if dragged != id {
-                            let from = self.doc.find_layer(dragged);
-                            if let Some(from) = from {
-                                match self.history.transact("Reorder layer", &mut self.doc, |d| {
-                                    d.move_layer(from, idx)
-                                }) {
-                                    Ok(()) => {
-                                        self.status = "Layer moved.".into();
-                                    }
-                                    Err(e) => self.status = e.to_string(),
-                                }
-                                self.mark_composite_dirty();
-                            }
-                        }
+                    // Right-click menu (on the row background, thumbnail and
+                    // name): blend, opacity and everything else lives there.
+                    for target in &menu_targets {
+                        target.context_menu(|ui| self.layer_context_menu(ui, idx));
                     }
-                    // Right-click menu: everything except add/remove lives here.
-                    row.response.context_menu(|ui| {
-                        if ui.button("Duplicate").clicked() {
-                            let _ = self
-                                .history
-                                .transact("Duplicate layer", &mut self.doc, |d| {
-                                    d.duplicate_layer(idx).map(|_| ())
-                                });
-                            self.mark_composite_dirty();
-                        }
-                        if ui.button("Merge down").clicked() {
-                            match self
-                                .history
-                                .transact("Merge down", &mut self.doc, |d| d.merge_down(idx))
-                            {
-                                Ok(()) => {}
-                                Err(e) => self.status = e.to_string(),
-                            }
-                            self.texture = None;
-                            self.mark_composite_dirty();
-                        }
-                        ui.separator();
-                        if ui.button("Raise").clicked() {
-                            if idx + 1 < self.doc.layers.len() {
-                                let _ = self.history.transact("Raise layer", &mut self.doc, |d| {
-                                    d.move_layer(idx, idx + 1)
-                                });
-                                self.mark_composite_dirty();
-                            }
-                        }
-                        if ui.button("Lower").clicked() {
-                            if idx > 0 {
-                                let _ = self.history.transact("Lower layer", &mut self.doc, |d| {
-                                    d.move_layer(idx, idx - 1)
-                                });
-                                self.mark_composite_dirty();
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("Rename…").clicked() {
-                            self.rename_target = Some(idx);
-                        }
-                        if ui.button("Delete").clicked() {
-                            match self.history.transact("Delete layer", &mut self.doc, |d| {
-                                d.remove_layer(idx).map(|_| ())
-                            }) {
-                                Ok(()) => {}
-                                Err(e) => self.status = e.to_string(),
-                            }
-                            self.mark_composite_dirty();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if is_active {
-                            ui.weak("active");
-                        }
-                        if !visible {
-                            ui.weak("hidden");
-                        }
-                    });
                     if Some(idx) == self.rename_target {
                         let mut name = self.doc.layers[idx].name.clone();
                         ui.horizontal(|ui| {
                             ui.text_edit_singleline(&mut name);
                             if ui.small_button("OK").clicked() {
+                                self.commit_transform();
                                 let id = self.doc.layers[idx].id;
                                 let _ = self.history.transact("Rename layer", &mut self.doc, |d| {
                                     let i = d.find_layer(id).unwrap();
@@ -3169,73 +6525,260 @@ impl CanvasForgeApp {
                             }
                         });
                     }
-                    if is_active {
-                        ui.horizontal(|ui| {
-                            ui.label("Opacity");
-                            let mut op = self.doc.layers[idx].opacity;
-                            if ui.add(egui::Slider::new(&mut op, 0.0..=1.0)).changed() {
-                                let before = self.doc.clone();
-                                self.doc.layers[idx].opacity = op;
-                                self.doc.mark_dirty();
-                                let after = self.doc.clone();
-                                self.history
-                                    .push_structure("Layer opacity", &before, &after);
-                                self.mark_composite_dirty();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Blend");
-                            let mut blend = self.doc.layers[idx].blend;
-                            egui::ComboBox::from_id_salt("blend")
-                                .selected_text(blend.name())
-                                .show_ui(ui, |ui| {
-                                    for b in BlendMode::all() {
-                                        ui.selectable_value(&mut blend, *b, b.name());
-                                    }
-                                });
-                            if blend != self.doc.layers[idx].blend {
-                                let _ = self.history.transact("Blend mode", &mut self.doc, |d| {
-                                    d.layers[idx].blend = blend;
-                                    d.mark_dirty();
-                                    Ok(())
-                                });
-                                self.mark_composite_dirty();
-                            }
-                        });
-                    }
                 }
             });
 
-        egui::CollapsingHeader::new("History")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(self.history.can_undo(), |ui| {
-                        if ui.button("Undo").clicked() {
-                            self.undo();
+        // Pointer-driven layer reorder: the insertion gap follows the pointer,
+        // a line marks where the layer lands, and release commits the move.
+        if let Some(drag_id) = self.layer_drag {
+            let n = self.doc.layers.len();
+            let pointer = ui.input(|i| i.pointer.latest_pos());
+            let held = ui.input(|i| i.pointer.primary_down());
+            match self.doc.find_layer(drag_id) {
+                None => self.layer_drag = None,
+                Some(from) => match pointer {
+                    Some(p) if n > 0 => {
+                        let gap = layer_drop_gap(&row_rects, p.y);
+                        // Index the layer ends at after removal from `from`.
+                        let to = if from < gap { gap - 1 } else { gap };
+                        if held {
+                            if to != from {
+                                let r = row_rects[0];
+                                let y = if gap == n {
+                                    row_rects[n - 1].top()
+                                } else if gap == 0 {
+                                    row_rects[0].bottom()
+                                } else {
+                                    (row_rects[gap].bottom() + row_rects[gap - 1].top()) * 0.5
+                                };
+                                ui.painter().line_segment(
+                                    [egui::pos2(r.left(), y), egui::pos2(r.right(), y)],
+                                    egui::Stroke::new(2.0, Color32::from_rgb(0, 150, 220)),
+                                );
+                            }
+                        } else {
+                            self.layer_drag = None;
+                            if to != from {
+                                self.commit_transform();
+                                match self.history.transact("Reorder layer", &mut self.doc, |d| {
+                                    d.move_layer(from, to)
+                                }) {
+                                    Ok(()) => self.status = "Layer moved.".into(),
+                                    Err(e) => self.status = e.to_string(),
+                                }
+                                self.mark_composite_dirty();
+                            }
                         }
+                    }
+                    _ => {
+                        if !held {
+                            self.layer_drag = None;
+                        }
+                    }
+                },
+            }
+        }
+
+        // Action bar pinned to the bottom of the dock.
+        ui.separator();
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), bar_h),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                    if icon_button_sized(
+                        ui,
+                        egui::include_image!("../assets/icons/trash-2.svg"),
+                        Color32::from_gray(215),
+                        30.0,
+                        "Delete the active layer",
+                    )
+                    .clicked()
+                    {
+                        self.commit_transform();
+                        let idx = self.doc.active;
+                        match self.history.transact("Delete layer", &mut self.doc, |d| {
+                            d.remove_layer(idx).map(|_| ())
+                        }) {
+                            Ok(()) => {}
+                            Err(e) => self.status = e.to_string(),
+                        }
+                        self.mark_composite_dirty();
+                    }
+                    if icon_button_sized(
+                        ui,
+                        egui::include_image!("../assets/icons/copy.svg"),
+                        Color32::from_gray(215),
+                        30.0,
+                        "Duplicate the active layer",
+                    )
+                    .clicked()
+                    {
+                        self.commit_transform();
+                        let idx = self.doc.active;
+                        let _ = self.history.transact("Duplicate layer", &mut self.doc, |d| {
+                            d.duplicate_layer(idx).map(|_| ())
+                        });
+                        self.mark_composite_dirty();
+                    }
+                    if icon_button_sized(
+                        ui,
+                        egui::include_image!("../assets/icons/plus.svg"),
+                        Color32::from_gray(215),
+                        30.0,
+                        "Add a new layer",
+                    )
+                    .clicked()
+                    {
+                        self.commit_transform();
+                        let before = self.doc.clone();
+                        self.doc.add_layer(None);
+                        let after = self.doc.clone();
+                        self.history.push_structure("Add layer", &before, &after);
+                        self.mark_composite_dirty();
+                    }
+                    ui.weak("Right-click a layer");
+            },
+        );
+    }
+
+    /// Picks an image and shows it over the canvas, fitted and centred.
+    fn import_reference(&mut self, ctx: &egui::Context) -> Result<(), ForgeError> {
+        let Some(p) = crate::platform::pick_open_image() else {
+            return Err(ForgeError::Cancelled);
+        };
+        let doc = crate::formats::import_image(&p)?;
+        let (w, h) = (doc.width as usize, doc.height as usize);
+        let rgba = doc.composite_fast();
+        let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+        let tex = ctx.load_texture("reference", img, TextureOptions::LINEAR);
+        let (cw, ch) = (self.doc.width as f32, self.doc.height as f32);
+        let scale = (cw / w as f32).min(ch / h as f32).min(1.0);
+        let mut r = ReferenceImage {
+            tex,
+            pos: (0.0, 0.0),
+            scale,
+            opacity: 0.5,
+            visible: true,
+            move_mode: false,
+            locked: false,
+        };
+        let (rw, rh) = r.size();
+        r.pos = ((cw - rw) * 0.5, (ch - rh) * 0.5);
+        self.reference = Some(r);
+        self.ref_grab = None;
+        self.show_reference = true;
+        self.status = format!("Reference image: {}", p.display());
+        Ok(())
+    }
+
+    /// Move-mode reference drag. Returns true while the reference owns the
+    /// pointer, so tools stay idle during the drag.
+    fn drive_reference_move(
+        &mut self,
+        img: egui::Rect,
+        zoom: f32,
+        can_start: bool,
+        pressed: bool,
+        released: bool,
+        down: bool,
+        pointer: Option<egui::Pos2>,
+    ) -> bool {
+        let Some(r) = self.reference.as_mut() else {
+            self.ref_grab = None;
+            return false;
+        };
+        if let Some((gx, gy)) = self.ref_grab {
+            if released || !down {
+                self.ref_grab = None;
+            } else if let Some(p) = pointer {
+                let (cx, cy) = to_canvas(img, zoom, p);
+                r.pos = (cx - gx, cy - gy);
+            }
+            return true;
+        }
+        if !(r.move_mode && r.visible && !r.locked) {
+            return false;
+        }
+        if pressed && can_start {
+            if let Some(p) = pointer {
+                let (cx, cy) = to_canvas(img, zoom, p);
+                self.ref_grab = Some((cx - r.pos.0, cy - r.pos.1));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Floating controls for the reference image.
+    fn reference_window(&mut self, ctx: &egui::Context) {
+        if !self.show_reference {
+            return;
+        }
+        let Some(r) = self.reference.as_mut() else {
+            self.show_reference = false;
+            return;
+        };
+        let (cw, ch) = (self.doc.width as f32, self.doc.height as f32);
+        let [tw, th] = r.tex.size();
+        let (tw, th) = (tw as f32, th as f32);
+        let mut open = true;
+        let mut remove = false;
+        egui::Window::new("Reference image")
+            .open(&mut open)
+            .resizable(false)
+            .default_pos(ctx.content_rect().right_top() + Vec2::new(-300.0, 90.0))
+            .show(ctx, |ui| {
+                ui.checkbox(&mut r.visible, "Show on canvas");
+                ui.checkbox(&mut r.move_mode, "Move mode (drag on canvas moves it)")
+                    .on_hover_text("While on, dragging the canvas moves the reference instead of painting.");
+                ui.checkbox(&mut r.locked, "Lock position and size")
+                    .on_hover_text("Stops canvas drags and the X/Y/scale controls from moving it.");
+                ui.add(egui::Slider::new(&mut r.opacity, 0.0..=1.0).text("Opacity"));
+                ui.add_enabled(
+                    !r.locked,
+                    egui::Slider::new(&mut r.scale, 0.05..=5.0)
+                        .logarithmic(true)
+                        .text("Scale"),
+                );
+                ui.add_enabled_ui(!r.locked, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("X");
+                        ui.add(egui::DragValue::new(&mut r.pos.0).speed(1.0));
+                        ui.label("Y");
+                        ui.add(egui::DragValue::new(&mut r.pos.1).speed(1.0));
                     });
-                    ui.add_enabled_ui(self.history.can_redo(), |ui| {
-                        if ui.button("Redo").clicked() {
-                            self.redo();
+                });
+                ui.add_enabled_ui(!r.locked, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Fit to canvas").clicked() {
+                            r.scale = (cw / tw).min(ch / th).min(5.0).max(0.05);
+                        }
+                        if ui.button("Center").clicked() {
+                            let (rw, rh) = (tw * r.scale, th * r.scale);
+                            r.pos = ((cw - rw) * 0.5, (ch - rh) * 0.5);
                         }
                     });
                 });
-                ui.label(format!(
-                    "{} undo · {} redo · {:.1} MB",
-                    self.history.len(),
-                    self.history.redo_len(),
-                    self.history.memory_bytes() as f32 / 1_048_576.0
-                ));
-                if let Some(l) = self.history.undo_label() {
-                    ui.label(format!("Next undo: {l}"));
+                ui.separator();
+                if ui.button("Remove reference").clicked() {
+                    remove = true;
                 }
-                let _ = ctx;
             });
+        if remove {
+            self.reference = None;
+            self.ref_grab = None;
+            self.show_reference = false;
+        } else if !open {
+            self.show_reference = false;
+        }
     }
 
     fn canvas_area(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let available = ui.available_rect_before_wrap();
+        let full = ui.available_rect_before_wrap();
+        let mut available = full;
+        if self.show_rulers {
+            available.min += Vec2::splat(RULER_W);
+        }
         if self.fit_requested {
             let aw = available.width().max(1.0);
             let ah = available.height().max(1.0);
@@ -3247,8 +6790,12 @@ impl CanvasForgeApp {
         }
         let img_rect = self.image_rect(available);
 
+        let canvas_bg = match self.settings.theme {
+            Theme::Dark => Color32::from_gray(24),
+            Theme::Light => Color32::from_gray(236),
+        };
         ui.painter()
-            .rect_filled(available, 0.0, Color32::from_gray(24));
+            .rect_filled(full, 0.0, canvas_bg);
 
         // Transparency checkerboard is baked into the display texture
         // (composite_over_checker): always full-canvas, zero extra shapes.
@@ -3276,6 +6823,20 @@ impl CanvasForgeApp {
             );
         }
 
+        if let Some(r) = self.reference.as_ref().filter(|r| r.visible) {
+            let (rw, rh) = r.size();
+            let rect = egui::Rect::from_min_size(
+                img_rect.min + Vec2::new(r.pos.0, r.pos.1) * self.zoom,
+                Vec2::new(rw, rh) * self.zoom,
+            );
+            ui.painter().with_clip_rect(available).image(
+                r.tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::from_white_alpha((r.opacity * 255.0).round() as u8),
+            );
+        }
+
         let response = ui.interact(
             available,
             ui.id().with("canvas_surface"),
@@ -3283,6 +6844,13 @@ impl CanvasForgeApp {
         );
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
         let over_image = pointer_pos.map(|p| img_rect.contains(p)).unwrap_or(false);
+        self.paint_grid_and_rulers(
+            ui,
+            full,
+            available,
+            img_rect,
+            pointer_pos.filter(|_| over_image),
+        );
 
         // Scroll wheel zooms toward the cursor (no modifier needed).
         let scroll = ctx.input(|i| i.smooth_scroll_delta);
@@ -3311,22 +6879,160 @@ impl CanvasForgeApp {
         self.cursor_canvas = pointer_pos
             .filter(|_| over_image)
             .map(|p| self.screen_to_canvas(img_rect, p));
+        // Hover outline turns to the pointer's recent direction, the same
+        // angle a stamped stroke would take (see build_dabs).
+        match (self.cursor_canvas, self.hover_last) {
+            (Some(cc), Some(last)) => {
+                let (dx, dy) = (cc.0 - last.0, cc.1 - last.1);
+                if dx * dx + dy * dy >= 2.25 {
+                    self.hover_angle = dy.atan2(dx);
+                    self.hover_last = Some(cc);
+                }
+            }
+            (Some(cc), None) => self.hover_last = Some(cc),
+            (None, _) => self.hover_last = None,
+        }
         let pen = crate::platform_win::pen_sample();
-        let pressure = pen.map(|s| s.pressure01).unwrap_or(1.0);
+        let raw_pressure = pen.map(|s| s.pressure01).unwrap_or(1.0);
+        // User-tunable response curve: raw stylus pressure is gamma-mapped
+        // before it drives size/opacity (Brush > Pen pressure sensitivity).
+        let pressure =
+            crate::brush::apply_pressure_curve(raw_pressure, self.brush.pressure_sensitivity);
         // Real pen data when the Windows Pointer hook reports it; mouse and
-        // unsupported tablets fall back to 1.0 (UI says so honestly).
-        self.last_pressure = if over_image { Some(pressure) } else { None };
+        // unsupported tablets fall back to 1.0 (UI says so honestly). The
+        // diagnostic readout keeps the raw value so a bad driver still shows.
+        self.last_pressure = if over_image { Some(raw_pressure) } else { None };
         self.pen_eraser = pen.map(|s| s.eraser).unwrap_or(false);
         self.pen_tilt = pen.and_then(|s| s.tilt);
-
+        self.pen_has_pressure = pen.is_some();
+        // Menus/popups must not leak pointer input to the canvas. A popup
+        // closes on the very frame it is dismissed, which is exactly when
+        // any_popup_open() already reads false — hence the short cooldown.
+        let popup_open = ctx.any_popup_open();
+        if popup_open {
+            self.popup_cooldown = Some(Instant::now());
+        }
+        let popup_blocked = popup_open
+            || self
+                .popup_cooldown
+                .map(|t| t.elapsed() < Duration::from_millis(150))
+                .unwrap_or(false);
+        // Modal windows (welcome/settings/dialogs) are separate egui areas,
+        // not popups — they must not let clicks through to the canvas.
+        let dialog_open = self.show_welcome
+            || self.show_settings
+            || self.show_brush_library
+            || self.show_new_doc
+            || self.show_shortcuts
+            || self.show_about
+            || self.show_licences
+            || self.confirm_pending.is_some()
+            || self.rename_target.is_some();
+        // The canvas surface is only usable when the pointer is over the
+        // image AND nothing else (popup, window, panel widget) covers it.
+        // Topmost-layer check: menus, combo lists and tooltips are separate
+        // foreground layers, so a click on them must never reach the canvas.
+        let on_canvas_layer = pointer_pos
+            .and_then(|p| ctx.layer_id_at(p))
+            .map_or(true, |l| l == ui.layer_id());
+        let canvas_usable = response.hovered()
+            && over_image
+            && on_canvas_layer
+            && !popup_blocked
+            && !dialog_open;
+        // Press edge: classic pointer-pressed-over-canvas (works for every
+        // tool) OR the z-order-aware down-on-canvas transition.
         let pressed_edge = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         let released_edge = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         let primary_down = ctx.input(|i| i.pointer.primary_down());
         let shift = ctx.input(|i| i.modifiers.shift);
         let zoom = self.zoom;
+        let down_on_canvas = response.is_pointer_button_down_on();
+        // While a transform or distort box is open it owns the pointer: presses that
+        // land on it (handles, body, rotate knob) drive it and never start a stroke
+        // or selection. A press elsewhere commits it and reaches the tool.
+        let xform_was_open = self.xform_op.is_some();
+        let persp_was_open = self.persp_op.is_some();
+        if !xform_was_open && !persp_was_open {
+            self.auto_open_transform(ctx);
+        }
+        let press_now = pressed_edge
+            && response.hovered()
+            && on_canvas_layer
+            && !popup_blocked
+            && !dialog_open
+            && !self.panning
+            && !space_down;
+        let latest = ctx.input(|i| i.pointer.latest_pos());
+        let press = if press_now {
+            latest.map(|p| to_canvas(img_rect, zoom, p))
+        } else {
+            None
+        };
+        let cur = latest.map(|p| to_canvas(img_rect, zoom, p));
+        let persp_owns_press = persp_was_open
+            && self.drive_perspective(press, cur, released_edge, primary_down, zoom);
+        let xform_owns_press = persp_owns_press
+            || (xform_was_open
+                && self.drive_transform(press, cur, released_edge, primary_down, shift, zoom));
+        // Move-mode reference takes canvas drags; while it owns the pointer
+        // every tool branch below sees the canvas as blocked.
+        let ref_owns = !xform_owns_press
+            && self.drive_reference_move(
+                img_rect,
+                zoom,
+                canvas_usable && !self.panning && !space_down,
+                pressed_edge,
+                released_edge,
+                primary_down,
+                pointer_pos,
+            );
+        let popup_blocked = popup_blocked || ref_owns;
+        let mirror_owns = !xform_owns_press
+            && !ref_owns
+            && self.drive_mirror_drag(
+                img_rect,
+                zoom,
+                canvas_usable && !self.panning && !space_down,
+                pressed_edge,
+                released_edge,
+                primary_down,
+                pointer_pos,
+            );
+        let popup_blocked = popup_blocked || mirror_owns;
+        let pressed_on_canvas = canvas_usable
+            && !xform_owns_press
+            && !ref_owns
+            && !mirror_owns
+            && ((pressed_edge && over_image) || (down_on_canvas && !self.prev_canvas_down));
+        self.prev_canvas_down = down_on_canvas;
 
-        if !self.panning && !space_down && self.tool.brush_tool().is_some() {
-            if pressed_edge && over_image {
+        // Abort any in-flight canvas work the moment the pointer is captured
+        // by UI again — otherwise a stroke keeps painting under a menu.
+        if !canvas_usable {
+            if self.active_stroke.is_some() {
+                let label = self.brush_stroke_label();
+                self.end_stroke(label);
+            }
+            if self.move_op.is_some() {
+                self.cancel_move();
+            }
+            if self.shape_draft.is_some() {
+                self.shape_draft = None;
+            }
+        }
+
+        // A stroke ends on release wherever the release lands. Gating this on
+        // popups, panning or space used to let a release slip through: the
+        // stroke stayed open and the next press silently replaced it, so its
+        // pixels never reached undo history.
+        if self.active_stroke.is_some() && (released_edge || !primary_down) {
+            let label = self.brush_stroke_label();
+            self.end_stroke(label);
+        }
+
+        if !popup_blocked && !dialog_open && !self.panning && !space_down && self.tool.brush_tool().is_some() {
+            if pressed_on_canvas {
                 if let Some(cc) = self.cursor_canvas {
                     self.begin_stroke(cc, pressure);
                 }
@@ -3337,25 +7043,8 @@ impl CanvasForgeApp {
                     self.extend_stroke(to_canvas(img_rect, zoom, p), pressure);
                 }
             }
-            if released_edge && self.active_stroke.is_some() {
-                let pen_erase = self
-                    .active_stroke
-                    .as_ref()
-                    .map(|s| s.pen_erase)
-                    .unwrap_or(false);
-                let label = if pen_erase {
-                    "Erase (pen)"
-                } else {
-                    match self.tool {
-                        Tool::Eraser => "Erase",
-                        Tool::Pencil => "Pencil stroke",
-                        _ => "Brush stroke",
-                    }
-                };
-                self.end_stroke(label);
-            }
-        } else if !self.panning && !space_down && self.tool.is_shape() {
-            if pressed_edge && over_image {
+        } else if !popup_blocked && !dialog_open && !self.panning && !space_down && self.tool.is_shape() {
+            if pressed_on_canvas {
                 if self.layer_editable().is_some() {
                     if let Some(cc) = self.cursor_canvas {
                         self.shape_draft = Some(ShapeDraft {
@@ -3377,10 +7066,10 @@ impl CanvasForgeApp {
                     self.commit_shape(d, shift);
                 }
             }
-        } else if !self.panning && !space_down && self.tool == Tool::RectSelect {
+        } else if !popup_blocked && !dialog_open && !self.panning && !space_down && self.tool == Tool::RectSelect {
             match self.select_shape {
                 SelectionShape::Rect | SelectionShape::Ellipse => {
-                    if pressed_edge {
+                    if pressed_on_canvas {
                         if let Some(p) = pointer_pos {
                             let cc = to_canvas(img_rect, zoom, p);
                             self.select_draft = Some((cc, cc));
@@ -3399,7 +7088,7 @@ impl CanvasForgeApp {
                     }
                 }
                 SelectionShape::Lasso => {
-                    if pressed_edge {
+                    if pressed_on_canvas {
                         if let Some(p) = pointer_pos {
                             self.lasso_path = vec![to_canvas(img_rect, zoom, p)];
                         }
@@ -3421,7 +7110,7 @@ impl CanvasForgeApp {
                 }
                 SelectionShape::Polygon | SelectionShape::Smooth => {
                     // Clicks append points; Enter / clicking near the start closes.
-                    if pressed_edge {
+                    if pressed_on_canvas {
                         if let Some(p) = pointer_pos {
                             let cc = to_canvas(img_rect, zoom, p);
                             let close = match (self.poly_points.first(), self.poly_points.len()) {
@@ -3442,21 +7131,63 @@ impl CanvasForgeApp {
                     }
                 }
             }
-        } else if !self.panning && !space_down && self.tool == Tool::Crop {
-            if pressed_edge {
-                if let Some(p) = pointer_pos {
+        }
+        // ---- Crop: handle-based editing (no drag-to-select) ----
+        if self.tool == Tool::Crop {
+            // Start from the full canvas so there is always something to grab.
+            if self.crop_rect.is_none() {
+                self.crop_rect = Some(IRect::new(
+                    0,
+                    0,
+                    self.doc.width,
+                    self.doc.height,
+                ));
+            }
+            if !popup_blocked && !dialog_open && !self.panning && !space_down && pressed_on_canvas {
+                if let (Some(p), Some(r)) = (pointer_pos, self.crop_rect) {
                     let cc = to_canvas(img_rect, zoom, p);
-                    self.crop_anchor = Some(cc);
-                    self.crop_rect = Some(IRect::new(cc.0 as i32, cc.1 as i32, 1, 1));
+                    self.crop_handle = crop_hit_test(&r, img_rect, zoom, p);
+                    if self.crop_handle.is_some() {
+                        self.crop_anchor = Some(cc);
+                        self.crop_origin = Some(r);
+                    }
                 }
             } else if primary_down {
-                if let (Some(a), Some(p)) = (self.crop_anchor, pointer_pos) {
-                    let r = Self::normalize_drag(a, to_canvas(img_rect, zoom, p), false);
-                    self.crop_rect = r.clamp(self.doc.width, self.doc.height);
+                if let (Some(handle), Some(a), Some(origin)) =
+                    (self.crop_handle, self.crop_anchor, self.crop_origin)
+                {
+                    if let Some(p) = pointer_pos {
+                        let cur = to_canvas(img_rect, zoom, p);
+                        // Clamp position, never shrink or cancel the edit.
+                        let next = crop_clamp_to_doc(
+                            crop_adjust(origin, handle, a, cur),
+                            self.doc.width,
+                            self.doc.height,
+                        );
+                        self.crop_rect = Some(next);
+                    }
+                    ctx.request_repaint();
                 }
             }
-        } else if !self.panning && !space_down && self.tool == Tool::Move {
-            if pressed_edge && over_image {
+            if released_edge && (self.crop_handle.is_some() || self.crop_anchor.is_some()) {
+                // A click without a drag keeps the rect where it is.
+                self.crop_handle = None;
+                self.crop_anchor = None;
+                self.crop_origin = None;
+                if let Some(r) = self.crop_rect {
+                    if r.w == 0 || r.h == 0 {
+                        self.crop_rect = Some(IRect::new(
+                            0,
+                            0,
+                            self.doc.width,
+                            self.doc.height,
+                        ));
+                    }
+                }
+            }
+        }
+        if !popup_blocked && !dialog_open && !self.panning && !space_down && self.tool == Tool::Move {
+            if pressed_on_canvas {
                 if let Some(cc) = self.cursor_canvas {
                     self.begin_move(cc);
                 }
@@ -3468,22 +7199,24 @@ impl CanvasForgeApp {
             if released_edge && self.move_op.is_some() {
                 self.end_move();
             }
-        } else if self.tool == Tool::Eyedropper && released_edge && over_image {
+        } else if self.tool == Tool::Eyedropper && pressed_on_canvas {
             if let Some((x, y)) = self.cursor_canvas {
                 if let Some(c) = self.doc.sample_composite(x as i32, y as i32) {
                     self.fg = c;
                     self.brush.color = self.fg;
+                    self.sync_picker_from_fg();
                     self.status =
                         format!("Picked #{:02X}{:02X}{:02X} a={}", c[0], c[1], c[2], c[3]);
                     self.tool = Tool::Brush;
                 }
             }
-        } else if self.tool == Tool::Fill && released_edge && over_image {
+        } else if self.tool == Tool::Fill && pressed_on_canvas {
             if let Some((x, y)) = self.cursor_canvas {
                 let before = self.doc.clone();
                 let idx = self.doc.active;
                 let w = self.doc.width;
                 let h = self.doc.height;
+                let tolerance = (self.fill_tolerance * 2.55).round().clamp(0.0, 255.0) as u8;
                 let n = crate::brush::flood_fill(
                     &mut self.doc.layers[idx].pixels,
                     w,
@@ -3491,7 +7224,8 @@ impl CanvasForgeApp {
                     x as i32,
                     y as i32,
                     self.fg,
-                    12,
+                    tolerance,
+                    self.brush.opacity,
                 );
                 if n > 0 {
                     self.doc.touch_layer(idx);
@@ -3596,51 +7330,224 @@ impl CanvasForgeApp {
             }
             ctx.request_repaint();
         }
+        if let Some(op) = self.xform_op.as_mut() {
+            if op.gpu && op.tex.is_none() {
+                let b = op.origin.bounds;
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [b.w as usize, b.h as usize],
+                    &op.src,
+                );
+                op.tex = Some(ctx.load_texture("transform-src", img, TextureOptions::LINEAR));
+            }
+        }
+        if let Some(op) = &self.xform_op {
+            let (xf, half) = (op.xf, op.half);
+            if let Some(tex) = &op.tex {
+                let alpha = self
+                    .doc
+                    .layers
+                    .get(op.layer_idx)
+                    .map_or(1.0, |l| l.opacity.clamp(0.0, 1.0));
+                let tint = Color32::from_white_alpha((alpha * 255.0).round() as u8);
+                // Local corners (-1,-1)…(-1,1) map to UV (0,0)…(0,1), matching the source image.
+                let local = [(-1.0, -1.0, 0.0, 0.0), (1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0), (-1.0, 1.0, 0.0, 1.0)];
+                let mut mesh = egui::Mesh::with_texture(tex.id());
+                for (ax, ay, u, v) in local {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: to_screen_pt(xform_point(&xf, half, ax, ay)),
+                        uv: egui::pos2(u, v),
+                        color: tint,
+                    });
+                }
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                ui.painter().add(egui::Shape::mesh(mesh));
+            }
+            let accent = Color32::from_rgb(0, 200, 255);
+            let outline = if op.origin.shape == SelectionShape::Rect || op.origin.outline.len() < 3 {
+                [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                    .iter()
+                    .map(|&(ax, ay)| xform_point(&xf, half, ax, ay))
+                    .collect()
+            } else {
+                xform_outline(&xf, op.start.src_centre, &op.origin.outline)
+            };
+            ants_outline(ui.painter(), &outline);
+            let top_mid = to_screen_pt(xform_point(&xf, half, 0.0, -1.0));
+            let up = (xf.rot.sin(), -xf.rot.cos());
+            let knob = top_mid + Vec2::new(up.0, up.1) * XFORM_ROT_GAP_PX;
+            ui.painter()
+                .line_segment([top_mid, knob], egui::Stroke::new(1.5, accent));
+            ui.painter().circle_filled(knob, 5.0, Color32::WHITE);
+            ui.painter()
+                .circle_stroke(knob, 5.0, egui::Stroke::new(1.5, accent));
+            for ay in -1..=1i32 {
+                for ax in -1..=1i32 {
+                    if ax == 0 && ay == 0 {
+                        continue;
+                    }
+                    let p = to_screen_pt(xform_point(&xf, half, ax as f32, ay as f32));
+                    ui.painter().circle_filled(p, 4.0, Color32::WHITE);
+                    ui.painter()
+                        .circle_stroke(p, 4.0, egui::Stroke::new(1.5, accent));
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        if let Some(op) = self.persp_op.as_mut() {
+            if op.gpu && op.tex.is_none() {
+                let b = op.origin.bounds;
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [b.w as usize, b.h as usize],
+                    &op.src,
+                );
+                op.tex = Some(ctx.load_texture("perspective-src", img, TextureOptions::LINEAR));
+            }
+        }
+        if let Some(op) = &self.persp_op {
+            let accent = Color32::from_rgb(0, 200, 255);
+            let b = op.origin.bounds;
+            let (bw, bh) = (b.w as f32, b.h as f32);
+            if let (Some(tex), Some(m)) = (&op.tex, perspective::src_to_quad(b.w, b.h, &op.corners)) {
+                let alpha = self
+                    .doc
+                    .layers
+                    .get(op.layer_idx)
+                    .map_or(1.0, |l| l.opacity.clamp(0.0, 1.0));
+                let tint = Color32::from_white_alpha((alpha * 255.0).round() as u8);
+                let n = PERSP_GRID;
+                let stride = n + 1;
+                let mut mesh = egui::Mesh::with_texture(tex.id());
+                for j in 0..=n {
+                    for i in 0..=n {
+                        let (u, v) = (i as f32 / n as f32, j as f32 / n as f32);
+                        let p = perspective::map_points(&m, &[(u * bw, v * bh)])[0];
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: to_screen_pt(p),
+                            uv: egui::pos2(u, v),
+                            color: tint,
+                        });
+                    }
+                }
+                for j in 0..n {
+                    for i in 0..n {
+                        let a = (j * stride + i) as u32;
+                        let b_ = a + 1;
+                        let c = a + stride as u32;
+                        let d = c + 1;
+                        mesh.add_triangle(a, b_, d);
+                        mesh.add_triangle(a, d, c);
+                    }
+                }
+                ui.painter().add(egui::Shape::mesh(mesh));
+            }
+            ants_outline(ui.painter(), &op.corners[..]);
+            for c in &op.corners {
+                let p = to_screen_pt(*c);
+                ui.painter().circle_filled(p, 5.0, Color32::WHITE);
+                ui.painter()
+                    .circle_stroke(p, 5.0, egui::Stroke::new(1.5, accent));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
         if let Some(sel) = &self.selection {
-            // Hide ants while a move drag is previewing (the pixels move).
-            if self.move_op.is_none() {
+            // Hide ants while a move drag is previewing (the pixels move) or a
+            // transform or distort box is shown in their place.
+            if self.move_op.is_none() && self.xform_op.is_none() && self.persp_op.is_none() {
                 ants_outline(ui.painter(), &sel.outline);
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
         }
-        // Crop rect overlay.
-        if let Some(cr) = &self.crop_rect {
+        // Crop rect overlay: handle grab points (Crop tool only).
+        let crop_rect = if self.tool == Tool::Crop {
+            self.crop_rect
+        } else {
+            None
+        };
+        if let Some(cr) = &crop_rect {
             let sr = egui::Rect::from_min_size(
                 to_screen_pt((cr.x as f32, cr.y as f32)),
                 Vec2::new(cr.w as f32 * self.zoom, cr.h as f32 * self.zoom),
             );
+            let accent = Color32::from_rgb(0, 200, 255);
+            // Frame.
             ui.painter().rect_stroke(
                 sr,
                 0.0,
-                egui::Stroke::new(2.0, Color32::from_rgb(0, 200, 255)),
-                egui::StrokeKind::Middle,
+                egui::Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
             );
-            paint_marching_polyline(
-                ui.painter(),
-                &[
-                    sr.left_top(),
-                    sr.right_top(),
-                    sr.right_bottom(),
-                    sr.left_bottom(),
-                ],
-                true,
-                ants_phase,
-            );
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            // Rule-of-thirds guides.
+            let third_x = [sr.left() + sr.width() / 3.0, sr.left() + sr.width() * 2.0 / 3.0];
+            let third_y = [sr.top() + sr.height() / 3.0, sr.top() + sr.height() * 2.0 / 3.0];
+            for x in third_x {
+                ui.painter().line_segment(
+                    [egui::pos2(x, sr.top()), egui::pos2(x, sr.bottom())],
+                    egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
+                );
+            }
+            for y in third_y {
+                ui.painter().line_segment(
+                    [egui::pos2(sr.left(), y), egui::pos2(sr.right(), y)],
+                    egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
+                );
+            }
+            // 8 grab handles (4 corners + 4 edges).
+            let h = (8.0 / self.zoom.max(0.05)).max(3.0);
+            let handle_at = |p: egui::Pos2, corner: bool| {
+                let s = if corner { h } else { h * 0.8 };
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(p, Vec2::splat(s)),
+                    1.5,
+                    accent,
+                );
+                ui.painter().rect_stroke(
+                    egui::Rect::from_center_size(p, Vec2::splat(s)),
+                    1.5,
+                    egui::Stroke::new(1.0, Color32::WHITE),
+                    egui::StrokeKind::Middle,
+                );
+            };
+            let (l, r) = (sr.left(), sr.right());
+            let (t, b) = (sr.top(), sr.bottom());
+            let (mx, my) = (sr.center().x, sr.center().y);
+            handle_at(egui::pos2(l, t), true);
+            handle_at(egui::pos2(r, t), true);
+            handle_at(egui::pos2(l, b), true);
+            handle_at(egui::pos2(r, b), true);
+            handle_at(egui::pos2(mx, t), false);
+            handle_at(egui::pos2(mx, b), false);
+            handle_at(egui::pos2(l, my), false);
+            handle_at(egui::pos2(r, my), false);
+            ctx.request_repaint();
         }
         if let Some(p) = pointer_pos {
             if over_image && self.tool.brush_tool().is_some() && !self.panning {
-                let d = self.brush.size * self.zoom;
-                ui.painter().circle_stroke(
-                    p,
-                    (d * 0.5).clamp(2.0, 400.0),
-                    egui::Stroke::new(1.5, Color32::WHITE),
-                );
-                ui.painter().circle_stroke(
-                    p,
-                    (d * 0.5).clamp(2.0, 400.0) + 1.0,
-                    egui::Stroke::new(1.0, Color32::BLACK),
-                );
+                let drawn = self.brush.tip.as_ref().is_some_and(|t| {
+                    // Only tips that turn with the stroke follow its direction.
+                    let angle = if t.turns_with_stroke() { self.hover_angle } else { 0.0 };
+                    t.valid()
+                        && paint_tip_outline(
+                            ui.painter(),
+                            t,
+                            self.brush.size * self.zoom,
+                            p,
+                            angle,
+                        )
+                });
+                if !drawn {
+                    let d = self.brush.size * self.zoom;
+                    ui.painter().circle_stroke(
+                        p,
+                        (d * 0.5).clamp(2.0, 400.0),
+                        egui::Stroke::new(1.5, Color32::WHITE),
+                    );
+                    ui.painter().circle_stroke(
+                        p,
+                        (d * 0.5).clamp(2.0, 400.0) + 1.0,
+                        egui::Stroke::new(1.0, Color32::BLACK),
+                    );
+                }
             }
             if self.tool == Tool::Eyedropper && over_image {
                 ui.painter()
@@ -3684,20 +7591,70 @@ impl CanvasForgeApp {
             match self.last_pressure {
                 Some(p) => {
                     let live = crate::pressure_available();
+                    // Compact driver diagnostic makes tablet issues
+                    // self-evident: pointer type, pen mask, raw pressure.
+                    let d = crate::platform_win::pen_debug();
+                    let t = match d.pointer_type {
+                        3 => "P",
+                        -2 => "noPen",
+                        _ => "?",
+                    };
+                    let wt = if d.wintab {
+                        format!(
+                            " wintab raw={} span={} n={}",
+                            d.wintab_raw, d.wintab_span, d.wintab_packets
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let diag = format!(
+                        "[{} mask={:#x} raw={} axis={} props={}{}]",
+                        t, d.pen_mask, d.raw_pressure, d.pointer_axis_max, d.pointer_props, wt
+                    );
                     match self.pen_tilt {
                         Some((tx, ty)) if live => {
-                            ui.label(format!("pressure {p:.2} pen tilt {tx:.0}/{ty:.0}"));
+                            ui.label(format!("pressure {p:.2} pen tilt {tx:.0}/{ty:.0} {diag}"));
                         }
                         _ if live => {
-                            ui.label(format!("pressure {p:.2} pen"));
+                            ui.label(format!("pressure {p:.2} pen {diag}"));
                         }
                         _ => {
-                            ui.label(format!("pressure {p:.2}"));
+                            ui.label(format!("pressure {p:.2} {diag}"));
                         }
                     }
                 }
                 None => {
-                    ui.label("pressure —");
+                    if !crate::platform_win::pen_hook_installed() {
+                        ui.label("pen: hook not installed");
+                    } else if crate::platform_win::pen_packet_count() == 0 {
+                        let other = crate::platform_win::pen_other_packet_count();
+                        if other > 0 {
+                            ui.label(format!(
+                                "pen: {other} mouse/touch packets but no pen input — Windows Ink is off"
+                            ));
+                        } else {
+                            ui.label("pen: no packets");
+                        }
+                    } else if !crate::platform_win::pen_has_pressure() {
+                        ui.label("pen: pen seen but driver reports NO pressure");
+                    } else {
+                        ui.label("pen: awaiting fresh sample");
+                    }
+                    // Say exactly how far the Wintab path got, so a missing
+                    // pressure reading is diagnosable without guessing.
+                    let wt = crate::platform_win::pen_wintab_status();
+                    if !wt.is_empty() {
+                        ui.label(format!("wintab: {wt}"));
+                    }
+                    // Axis values persist across contacts, so this stays
+                    // readable with the pen lifted.
+                    let d = crate::platform_win::pen_debug();
+                    if d.pointer_props != 0 || d.pointer_axis_max != 0 {
+                        ui.label(format!(
+                            "pen axis={} props={}",
+                            d.pointer_axis_max, d.pointer_props
+                        ));
+                    }
                 }
             }
             ui.separator();
@@ -3723,7 +7680,9 @@ impl CanvasForgeApp {
                 }
             }
             ui.separator();
-            ui.label(self.status.clone());
+            // Lay the right-hand readouts out first, then give the status hint
+            // the room that is left. Drawing the hint first let long messages
+            // run underneath the undo/perf text.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("{} undo", self.history.len()));
                 if self.perf {
@@ -3744,17 +7703,240 @@ impl CanvasForgeApp {
                          Comp ~= dirty-rect composite during strokes, full canvas otherwise.",
                     );
                 }
+                ui.separator();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(self.status.clone()).truncate());
+                });
             });
         });
     }
 
+    /// App settings: theme, checkerboard, renderer backend, preferred GPU.
+    /// Theme and checkerboard apply immediately; renderer/GPU changes take
+    /// effect on the next launch (eframe picks the backend at startup).
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        let mut theme_changed = false;
+        let mut checker_changed = false;
+        let mut reload_gpus = false;
+        // Probe adapters once, lazily (PowerShell CIM costs a few hundred ms).
+        if !self.gpu_list_loaded {
+            self.gpu_list = detect_gpus();
+            self.gpu_list_loaded = true;
+        }
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(400.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Appearance");
+                    ui.horizontal(|ui| {
+                        ui.label("Theme");
+                        let mut t = self.settings.theme;
+                        egui::ComboBox::from_id_salt("theme")
+                            .selected_text(match self.settings.theme {
+                                Theme::Dark => "Dark",
+                                Theme::Light => "Light",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut t, Theme::Dark, "Dark");
+                                ui.selectable_value(&mut t, Theme::Light, "Light");
+                            });
+                        if t != self.settings.theme {
+                            self.settings.theme = t;
+                            theme_changed = true;
+                        }
+                    });
+                    if ui
+                        .checkbox(&mut self.settings.checkerboard, "Transparency checkerboard")
+                        .changed()
+                    {
+                        checker_changed = true;
+                    }
+                    ui.weak(match self.settings.theme {
+                        Theme::Dark => "Dark theme draws dark checker tones.",
+                        Theme::Light => "Light theme draws light checker tones.",
+                    });
+
+                    ui.separator();
+                    ui.heading("Brushes");
+                    ui.checkbox(
+                        &mut self.settings.show_pressure_controls,
+                        "Show pressure controls in the brush panel",
+                    )
+                    .on_hover_text(
+                        "Pressure -> size, min size, response curve and the pen status line. \
+                         Off keeps the brush panel simple; the defaults stay in effect.",
+                    );
+
+                    ui.separator();
+                    ui.heading("Discord");
+                    ui.checkbox(
+                        &mut self.settings.discord_rpc,
+                        "Show what I'm editing in Discord",
+                    )
+                    .on_hover_text(
+                        "Rich Presence shows the open file name, the current tool and brush. \
+                         Full paths are never sent. Needs the Discord desktop app running.",
+                    );
+
+                    ui.separator();
+                    ui.heading("Graphics");
+                    ui.horizontal(|ui| {
+                        ui.label("Renderer");
+                        let mut r = self.settings.renderer;
+                        egui::ComboBox::from_id_salt("renderer")
+                            .selected_text(match self.settings.renderer {
+                                RendererChoice::Auto => "Automatic (recommended)",
+                                RendererChoice::OpenGl => "OpenGL",
+                                RendererChoice::Wgpu => "GPU (Vulkan / Direct3D 12)",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut r,
+                                    RendererChoice::Auto,
+                                    "Automatic (recommended)",
+                                );
+                                ui.selectable_value(&mut r, RendererChoice::OpenGl, "OpenGL");
+                                ui.selectable_value(
+                                    &mut r,
+                                    RendererChoice::Wgpu,
+                                    "GPU (Vulkan / Direct3D 12)",
+                                );
+                            });
+                        if r != self.settings.renderer {
+                            self.settings.renderer = r;
+                        }
+                    });
+                    ui.weak("Applies on next launch.");
+
+                    // Preferred GPU picker over the detected adapters.
+                    let auto = self.settings.preferred_gpu.is_empty();
+                    let label = if auto {
+                        "Automatic".to_string()
+                    } else {
+                        self.settings.preferred_gpu.clone()
+                    };
+                    egui::ComboBox::from_label("Preferred GPU")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(auto, "Automatic")
+                                .clicked()
+                            {
+                                self.settings.preferred_gpu.clear();
+                            }
+                            for g in &self.gpu_list {
+                                let sel = self.settings.preferred_gpu == g.name;
+                                let vram = if g.vram > 0 {
+                                    format!(" ({} MB reported)", g.vram / 1024 / 1024)
+                                } else {
+                                    String::new()
+                                };
+                                if ui
+                                    .selectable_label(
+                                        sel,
+                                        format!("{}{}", g.name, vram),
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.preferred_gpu = g.name.clone();
+                                }
+                            }
+                        });
+                    if self.gpu_list.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.weak("No adapters reported.");
+                            if ui.small_button("Retry").clicked() {
+                                reload_gpus = true;
+                            }
+                        });
+                    }
+                    ui.weak("Which device the driver picks is decided by the OS; the choice is recorded for multi-GPU systems.");
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Close").clicked() {
+                            self.show_settings = false;
+                        }
+                        if ui.button("Restart now").clicked() {
+                            save_settings(&self.settings);
+                            if let Ok(exe) = std::env::current_exe() {
+                                let _ = std::process::Command::new(exe).spawn();
+                            }
+                            std::process::exit(0);
+                        }
+                    });
+                });
+            });
+        self.show_settings = open;
+        if theme_changed {
+            self.apply_theme(ctx);
+        }
+        if checker_changed {
+            self.mark_composite_dirty();
+        }
+        if reload_gpus {
+            self.gpu_list = detect_gpus();
+            self.gpu_list_loaded = !self.gpu_list.is_empty();
+        }
+        save_settings(&self.settings);
+    }
+
+    /// Publishes the Discord presence for this frame. Cheap: the worker only
+    /// hears about real changes.
+    fn sync_discord_presence(&mut self) {
+        if !self.settings.discord_rpc {
+            self.discord.set(None);
+            return;
+        }
+        let project = self
+            .current_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let tool = self.tool.name().split(" (").next().unwrap_or("Editing");
+        let brush = if self.tool == Tool::Brush {
+            self.active_preset.as_deref()
+        } else {
+            None
+        };
+        self.discord.set(Some(crate::discord::Presence::new(
+            &project,
+            tool,
+            brush,
+            self.session_started_ms,
+        )));
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.show_settings {
+            self.settings_dialog(ctx);
+        }
+        if self.show_brush_library {
+            self.brush_library_dialog(ctx);
+        }
+        self.reference_window(ctx);
         if self.show_welcome {
-            egui::Window::new("Welcome to CanvasForge")
+            if self.welcome_art.is_none() {
+                if let Some(img) = welcome_art_image() {
+                    self.welcome_art = Some(ctx.load_texture("welcome-art", img, egui::TextureOptions::LINEAR));
+                }
+            }
+            egui::Window::new("Welcome to Doodl")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
+                    if let Some(tex) = self.welcome_art.clone() {
+                        // Crop the portrait artwork to a landscape banner around the lake.
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(340.0, 190.0), egui::Sense::hover());
+                        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.36), egui::pos2(1.0, 0.732));
+                        ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
+                    }
                     ui.label("A focused raster painting studio for Windows.");
                     ui.separator();
                     ui.label("• Left-drag to paint · Middle-drag to pan · Wheel to zoom");
@@ -3777,6 +7959,26 @@ impl CanvasForgeApp {
                                     self.error = Some(e.to_string());
                                 }
                             }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Brush library…")
+                            .on_hover_text("Preview, pick and install brushes")
+                            .clicked()
+                        {
+                            // Dismiss the start screen: this window would otherwise
+                            // be drawn on top of the library/settings.
+                            self.show_welcome = false;
+                            self.show_brush_library = true;
+                        }
+                        if ui
+                            .button("Settings…")
+                            .on_hover_text("Theme, checkerboard, renderer and GPU")
+                            .clicked()
+                        {
+                            self.show_welcome = false;
+                            self.show_settings = true;
                         }
                     });
                     if !self.recent.is_empty() {
@@ -3803,6 +8005,34 @@ impl CanvasForgeApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
+                    ui.set_min_width(540.0);
+                    ui.horizontal(|ui| {
+                        for (i, group) in NEW_DOC_GROUPS.iter().enumerate() {
+                            if ui.selectable_label(self.new_doc_tab == i, *group).clicked() {
+                                self.new_doc_tab = i;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    let group = NEW_DOC_GROUPS[self.new_doc_tab.min(NEW_DOC_GROUPS.len() - 1)];
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for &(tab, name, w, h) in NEW_DOC_PRESETS {
+                                    if tab != group {
+                                        continue;
+                                    }
+                                    let selected = self.new_w == w && self.new_h == h;
+                                    if preset_tile(ui, name, w, h, selected) {
+                                        self.new_w = w;
+                                        self.new_h = h;
+                                    }
+                                }
+                            });
+                        });
+                    ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Width");
                         ui.add(egui::DragValue::new(&mut self.new_w).range(1..=16384));
@@ -3813,19 +8043,6 @@ impl CanvasForgeApp {
                         &mut self.new_bg_white,
                         "White background (else transparent)",
                     );
-                    ui.horizontal(|ui| {
-                        for (w, h, name) in [
-                            (1920, 1080, "HD"),
-                            (2560, 1440, "QHD"),
-                            (3840, 2160, "4K"),
-                            (1080, 1080, "Square"),
-                        ] {
-                            if ui.small_button(name).clicked() {
-                                self.new_w = w;
-                                self.new_h = h;
-                            }
-                        }
-                    });
                     ui.horizontal(|ui| {
                         if ui.button("Create").clicked() {
                             self.do_new_document(ctx);
@@ -3840,6 +8057,7 @@ impl CanvasForgeApp {
         if self.show_shortcuts {
             egui::Window::new("Keyboard shortcuts")
                 .open(&mut self.show_shortcuts)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     egui::Grid::new("shortcuts").show(ui, |ui| {
                         for (k, a) in [
@@ -3847,8 +8065,8 @@ impl CanvasForgeApp {
                             ("L / U / O", "Line / Rectangle / Ellipse (Shift: constrain)"),
                             ("G / I / H", "Fill / Picker / Hand"),
                             ("M / V / C", "Select / Move / Crop"),
-                            ("Enter", "Close polygon / smooth selection"),
-                            ("Del / Esc", "Delete selection / clear selection"),
+                            ("Enter", "Close polygon / apply transform or crop"),
+                            ("Del / Esc", "Delete selection / reset transform, then clear selection"),
                             ("Ctrl+C / X / V", "Copy / cut / paste selection"),
                             ("[  ]", "Brush size down / up"),
                             ("X", "Swap foreground / background"),
@@ -3869,10 +8087,12 @@ impl CanvasForgeApp {
         }
 
         if self.show_about {
-            egui::Window::new("About CanvasForge")
+            let mut open_licences = false;
+            egui::Window::new("About Doodl")
                 .open(&mut self.show_about)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.heading("CanvasForge 0.1.0");
+                    ui.heading("Doodl 0.1.0");
                     ui.label("Professional-grade raster painting for Windows 10/11.");
                     ui.label(format!(
                         "Build: {} · egui/eframe 0.36 · sRGB working space (linear-light deferred).",
@@ -3880,7 +8100,43 @@ impl CanvasForgeApp {
                     ));
                     ui.label("Pressure uses real tablet data when the backend reports it; otherwise 1.0. Tilt not yet exposed.");
                     ui.separator();
-                    ui.label("MIT OR Apache-2.0. See DEPENDENCIES.md for third-party licenses.");
+                    ui.label("MIT OR Apache-2.0. Third-party licences and credits are built into this app.");
+                    if ui.button("View licences").clicked() {
+                        open_licences = true;
+                    }
+                    ui.weak("Credits: brushkit by Paweł Woźniak (MIT) for ABR and Procreate brush decoding · Inter (OFL) and Ubuntu/Hack fonts · Wintab pressure API (LCS/Telegraphics).");
+                });
+            if open_licences {
+                self.show_licences = true;
+            }
+        }
+
+        if self.show_licences {
+            egui::Window::new("Licences")
+                .open(&mut self.show_licences)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_size([680.0, 520.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.licences_page, 0, "Third-party");
+                        ui.selectable_value(&mut self.licences_page, 1, "Doodl (MIT)");
+                        ui.selectable_value(&mut self.licences_page, 2, "Doodl (Apache-2.0)");
+                    });
+                    ui.separator();
+                    let mut text: &str = match self.licences_page {
+                        0 => THIRD_PARTY_LICENSES,
+                        1 => DOODL_LICENSE_MIT,
+                        _ => DOODL_LICENSE_APACHE,
+                    };
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
                 });
         }
 
@@ -3923,3 +8179,149 @@ impl CanvasForgeApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dims(r: IRect) -> (i32, i32, u32, u32) {
+        (r.x, r.y, r.w, r.h)
+    }
+
+    #[test]
+    fn crop_move_applies_total_offset_from_origin() {
+        let origin = IRect::new(10, 10, 100, 100);
+        let a = (50.0, 50.0);
+        // Each frame re-applies the same pointer position to the same origin,
+        // so the result must not depend on how many frames ran.
+        let first = crop_adjust(origin, CropHandle::Move, a, (60.0, 47.0));
+        let again = crop_adjust(origin, CropHandle::Move, a, (60.0, 47.0));
+        assert_eq!(dims(first), (20, 7, 100, 100));
+        assert_eq!(dims(again), dims(first));
+    }
+
+    #[test]
+    fn crop_corner_drag_moves_only_that_corner() {
+        let origin = IRect::new(0, 0, 200, 100);
+        let r = crop_adjust(origin, CropHandle::CornerSE, (200.0, 100.0), (150.0, 80.0));
+        assert_eq!(dims(r), (0, 0, 150, 80));
+    }
+
+    #[test]
+    fn crop_edge_drag_cannot_invert() {
+        let origin = IRect::new(0, 0, 50, 50);
+        let r = crop_adjust(origin, CropHandle::East, (50.0, 25.0), (-40.0, 25.0));
+        assert_eq!(r.w, 1, "dragging past the west edge stops at 1px");
+        assert_eq!(r.x, 0);
+    }
+
+    #[test]
+    fn crop_hit_test_ignores_presses_outside_frame() {
+        let rect = IRect::new(0, 0, 100, 100);
+        let img = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0));
+        assert_eq!(
+            crop_hit_test(&rect, img, 1.0, egui::pos2(50.0, 50.0)),
+            Some(CropHandle::Move)
+        );
+        assert_eq!(
+            crop_hit_test(&rect, img, 1.0, egui::pos2(100.0, 100.0)),
+            Some(CropHandle::CornerSE)
+        );
+        assert_eq!(crop_hit_test(&rect, img, 1.0, egui::pos2(300.0, 300.0)), None);
+    }
+
+    fn identity_xform(centre: (f32, f32)) -> Xform {
+        Xform {
+            src_centre: centre,
+            pos: centre,
+            scale: (1.0, 1.0),
+            rot: 0.0,
+        }
+    }
+
+    #[test]
+    fn recent_colors_never_repeat() {
+        let mut recent = Vec::new();
+        push_recent_color(&mut recent, [10, 20, 30]);
+        push_recent_color(&mut recent, [200, 100, 50]);
+        push_recent_color(&mut recent, [10, 20, 30]);
+        assert_eq!(recent, vec![[10, 20, 30], [200, 100, 50]]);
+        push_recent_color(&mut recent, [0, 0, 0]);
+        assert_eq!(recent.len(), 2, "starter swatches are not repeated as recents");
+        for i in 0..40u8 {
+            push_recent_color(&mut recent, [i, 1, 2]);
+        }
+        assert_eq!(recent.len(), RECENT_COLORS_MAX);
+        let mut seen = recent.clone();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), recent.len());
+    }
+
+    #[test]
+    fn xform_outline_scales_about_source_centre() {
+        let xf = Xform {
+            src_centre: (10.0, 10.0),
+            pos: (10.0, 10.0),
+            scale: (2.0, 2.0),
+            rot: 0.0,
+        };
+        let out = xform_outline(&xf, (10.0, 10.0), &[(10.0, 10.0), (14.0, 10.0)]);
+        assert!((out[0].0 - 10.0).abs() < 1e-3 && (out[0].1 - 10.0).abs() < 1e-3);
+        assert!((out[1].0 - 18.0).abs() < 1e-3 && (out[1].1 - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn xform_grab_finds_corner_body_and_miss() {
+        let xf = identity_xform((50.0, 50.0));
+        let half = (40.0, 40.0);
+        assert_eq!(
+            xform_grab_at(&xf, half, (90.0, 90.0), XFORM_TOL_PX, XFORM_ROT_GAP_PX),
+            Some(XformGrab::Handle(1, 1))
+        );
+        assert_eq!(
+            xform_grab_at(&xf, half, (50.0, 50.0), XFORM_TOL_PX, XFORM_ROT_GAP_PX),
+            Some(XformGrab::Body)
+        );
+        assert_eq!(
+            xform_grab_at(&xf, half, (300.0, 300.0), XFORM_TOL_PX, XFORM_ROT_GAP_PX),
+            None
+        );
+        // The knob sits above the top edge: 50 - 40 - 24 = -14.
+        assert_eq!(
+            xform_grab_at(&xf, half, (50.0, -14.0), XFORM_TOL_PX, XFORM_ROT_GAP_PX),
+            Some(XformGrab::Rotate)
+        );
+    }
+
+    #[test]
+    fn xform_corner_scale_pins_opposite_corner() {
+        let xf = identity_xform((10.0, 10.0));
+        let half = (4.0, 4.0);
+        let drag = xform_start_drag(&xf, half, XformGrab::Handle(1, 1), (14.0, 14.0));
+        let out = xform_drag_to(&xf, drag, half, (22.0, 22.0), false);
+        assert!((out.scale.0 - 2.0).abs() < 1e-4);
+        assert!((out.scale.1 - 2.0).abs() < 1e-4);
+        assert!((out.pos.0 - 14.0).abs() < 1e-4);
+        assert!((out.pos.1 - 14.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn xform_rotate_follows_pointer_angle() {
+        let xf = identity_xform((0.0, 0.0));
+        let half = (4.0, 4.0);
+        let drag = xform_start_drag(&xf, half, XformGrab::Rotate, (0.0, -10.0));
+        let out = xform_drag_to(&xf, drag, half, (10.0, 0.0), false);
+        assert!((out.rot - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn xform_shift_rotate_snaps_to_fifteen_degrees() {
+        let xf = identity_xform((0.0, 0.0));
+        let half = (4.0, 4.0);
+        let drag = xform_start_drag(&xf, half, XformGrab::Rotate, (10.0, 0.0));
+        let out = xform_drag_to(&xf, drag, half, (10.0 * 0.2f32.cos(), 10.0 * 0.2f32.sin()), true);
+        assert!((out.rot - std::f32::consts::PI / 12.0).abs() < 1e-4);
+    }
+}
+

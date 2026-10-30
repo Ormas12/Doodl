@@ -45,10 +45,33 @@ pub struct BrushConfig {
     pub color: [u8; 4],
     pub pressure_size: bool,
     pub pressure_opacity: bool,
+    /// Size at zero pressure, as a fraction of `size`. 0 = taper to a point.
+    /// Old presets that predate this field load as 0.0 (the old hard-coded
+    /// floor was 0.15, which made every stroke start and end blunt).
+    #[serde(default)]
+    pub min_size: f32,
+    /// Opacity at zero pressure. 0 = the stroke fades out completely.
+    #[serde(default)]
+    pub min_opacity: f32,
+    /// Pen-pressure response curve. 1.0 = linear; below 1.0 needs a firmer
+    /// press before the stroke thickens, above 1.0 lets light touches register.
+    /// Applied as `raw^(1/sensitivity)` before size/opacity mapping.
+    #[serde(default = "default_pressure_sensitivity")]
+    pub pressure_sensitivity: f32,
     /// 0 (no smoothing) .. 0.95 (heavy). Exponential moving average factor.
     pub stabilizer: f32,
     /// Per-dab randomization 0..=1 (position/size/opacity jitter).
     pub jitter: f32,
+    /// Color dynamics: per-dab hue jitter 0..=1, a +/- fraction of the full
+    /// hue circle around the base color (Photoshop's color variation).
+    #[serde(default)]
+    pub hue_jitter: f32,
+    /// Color dynamics: per-dab saturation jitter 0..=1 (+/- around base).
+    #[serde(default)]
+    pub sat_jitter: f32,
+    /// Color dynamics: per-dab value (brightness) jitter 0..=1 (+/-).
+    #[serde(default)]
+    pub val_jitter: f32,
     /// Watercolor-style edge deposit 0..=1: shifts pigment toward the dab
     /// rim (granulating ring). 0 = normal soft disc.
     pub edge_boost: f32,
@@ -65,6 +88,10 @@ pub struct BrushTip {
     pub h: u32,
     /// Row-major alpha mask, len == w*h.
     pub alpha: Vec<u8>,
+    /// Authored tip rotation in radians (e.g. Photoshop's `Angl`). Tips that
+    /// carry one turn with the stroke when stamping.
+    #[serde(default)]
+    pub rotation: f32,
 }
 
 impl BrushTip {
@@ -106,12 +133,178 @@ impl BrushTip {
             w: tw,
             h: th,
             alpha,
+            rotation: 0.0,
         })
     }
 
     pub fn valid(&self) -> bool {
         self.w > 0 && self.h > 0 && self.alpha.len() == self.w as usize * self.h as usize
     }
+
+    /// True when the tip's file authored a rotation, so it turns with the
+    /// stroke. Tips without one stay fixed to the canvas.
+    pub fn turns_with_stroke(&self) -> bool {
+        self.rotation.abs() > 1e-4
+    }
+}
+
+fn default_pressure_sensitivity() -> f32 {
+    0.85
+}
+
+/// Pressure at which a pressure-sized brush reaches its configured size.
+const PRESSURE_SIZE_KNEE: f32 = 0.75;
+/// Size multiplier at full pressure. Above the knee the brush grows past its
+/// configured size, so a hard press gives more than the default.
+const PRESSURE_SIZE_MAX: f32 = 1.6;
+
+/// Map raw stylus pressure (0..=1) through the user's response curve.
+/// `sensitivity` 1.0 is linear (raw pen pressure 1:1). Above 1.0 gives more
+/// contrast: light touch stays small and a firm press is needed to reach the
+/// configured size. Below 1.0 boosts light contact instead.
+pub fn apply_pressure_curve(raw: f32, sensitivity: f32) -> f32 {
+    let s = sensitivity.clamp(0.2, 3.0);
+    raw.clamp(0.0, 1.0).powf(s)
+}
+
+/// Pressure → size multiplier (1.0 when pressure→size is off). At `p = 0` this
+/// is `min_size`. The configured size is reached at `PRESSURE_SIZE_KNEE`, so
+/// the last stretch of pressure has headroom: a hard press grows the brush up
+/// to `PRESSURE_SIZE_MAX` times its configured size.
+fn pressure_size_mul(cfg: &BrushConfig, p: f32) -> f32 {
+    if !cfg.pressure_size {
+        return 1.0;
+    }
+    if p <= PRESSURE_SIZE_KNEE {
+        cfg.min_size + (1.0 - cfg.min_size) * (p / PRESSURE_SIZE_KNEE)
+    } else {
+        let t = (p - PRESSURE_SIZE_KNEE) / (1.0 - PRESSURE_SIZE_KNEE);
+        1.0 + (PRESSURE_SIZE_MAX - 1.0) * t
+    }
+}
+
+/// Pressure → opacity multiplier (1.0 when pressure→opacity is off). At
+/// `p = 0` this is `min_opacity`, so the stroke can fade out completely.
+fn pressure_opacity_mul(cfg: &BrushConfig, p: f32) -> f32 {
+    if cfg.pressure_opacity {
+        cfg.min_opacity + (1.0 - cfg.min_opacity) * p
+    } else {
+        1.0
+    }
+}
+
+/// Smooth 0→1 ramp with zero slope at both ends, so an eased stroke has no
+/// visible kink where the blend meets the body.
+pub fn smoothstep01(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Length in px over which a stroke eases in at its start and out at its end.
+/// It scales with the brush so a large brush gets a proportionally long blend.
+pub fn stroke_ease_len(brush_size: f32) -> f32 {
+    (brush_size * 0.6).clamp(3.0, 80.0)
+}
+
+/// Start-of-stroke scale: 0.3 at the first dab, rising to 1 over `len` px of
+/// travel. The floor keeps a click's first dab visible.
+pub fn stroke_ease_factor(arc: f32, len: f32) -> f32 {
+    const FLOOR: f32 = 0.3;
+    FLOOR + (1.0 - FLOOR) * smoothstep01(arc / len.max(1e-3))
+}
+
+/// Dabs that carry a stroke past its lift point, shrinking and fading from the
+/// last laid dab down to nothing over `len` px along `dir`. The tip then ends
+/// in a soft taper instead of being cut off.
+pub fn stroke_tail_dabs(last: &Dab, dir: (f32, f32), len: f32) -> Vec<Dab> {
+    let norm = (dir.0 * dir.0 + dir.1 * dir.1).sqrt();
+    if norm < 1e-6 || len <= 0.0 || last.opacity <= 0.0 {
+        return Vec::new();
+    }
+    let (ux, uy) = (dir.0 / norm, dir.1 / norm);
+    let spacing = (last.size * 0.1).clamp(0.5, 4.0);
+    let pts = interpolate_points(
+        last.x,
+        last.y,
+        last.x + ux * len,
+        last.y + uy * len,
+        spacing,
+    );
+    let n = pts.len().max(1);
+    pts.into_iter()
+        .enumerate()
+        .map(|(i, (x, y))| {
+            let t = (i + 1) as f32 / n as f32;
+            let f = 1.0 - smoothstep01(t);
+            Dab {
+                x,
+                y,
+                size: (last.size * f).max(0.5),
+                opacity: last.opacity * f,
+                ..*last
+            }
+        })
+        .collect()
+}
+
+/// Mirror painting axes. Both mirrors across the canvas centre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MirrorMode {
+    #[default]
+    Off,
+    Vertical,
+    Horizontal,
+    Both,
+}
+
+impl MirrorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            MirrorMode::Off => "Off",
+            MirrorMode::Vertical => "Vertical axis",
+            MirrorMode::Horizontal => "Horizontal axis",
+            MirrorMode::Both => "Both axes",
+        }
+    }
+}
+
+/// Mirror copies of `dabs` across the axes at `axis` = (x, y): vertical mirrors
+/// reflect across `x = axis.0`, horizontal across `y = axis.1`. `tip_rot` is the
+/// authored rotation of a tip that turns with the stroke; `None` means the dabs
+/// carry no heading to reflect, so their rotation is left unchanged.
+pub fn mirror_dabs(dabs: &[Dab], mode: MirrorMode, axis: (f32, f32), tip_rot: Option<f32>) -> Vec<Dab> {
+    if mode == MirrorMode::Off {
+        return Vec::new();
+    }
+    let (ax, ay) = axis;
+    let flip_x = matches!(mode, MirrorMode::Vertical | MirrorMode::Both);
+    let flip_y = matches!(mode, MirrorMode::Horizontal | MirrorMode::Both);
+    let mut out = Vec::with_capacity(dabs.len() * 3);
+    for d in dabs {
+        let mut push = |x: f32, y: f32, total: f32| {
+            let mut m = *d;
+            m.x = x;
+            m.y = y;
+            if let Some(tr) = tip_rot {
+                m.rotation = total - tr;
+            }
+            out.push(m);
+        };
+        let phi = tip_rot.map(|tr| tr + d.rotation).unwrap_or(0.0);
+        let pi = std::f32::consts::PI;
+        // Reflection across x maps heading φ to π-φ, across y to -φ; the
+        // corner copy is both reflections, a half turn: φ+π.
+        if flip_x {
+            push(2.0 * ax - d.x, d.y, pi - phi);
+        }
+        if flip_y {
+            push(d.x, 2.0 * ay - d.y, -phi);
+        }
+        if flip_x && flip_y {
+            push(2.0 * ax - d.x, 2.0 * ay - d.y, phi + pi);
+        }
+    }
+    out
 }
 
 impl Default for BrushConfig {
@@ -123,9 +316,15 @@ impl Default for BrushConfig {
             spacing: 0.15,
             color: [20, 20, 20, 255],
             pressure_size: true,
-            pressure_opacity: true,
+            pressure_opacity: false,
+            min_size: 0.1,
+            min_opacity: 0.0,
+            pressure_sensitivity: default_pressure_sensitivity(),
             stabilizer: 0.35,
             jitter: 0.0,
+            hue_jitter: 0.0,
+            sat_jitter: 0.0,
+            val_jitter: 0.0,
             edge_boost: 0.0,
             tip: None,
         }
@@ -139,8 +338,14 @@ impl BrushConfig {
         c.opacity = c.opacity.clamp(0.0, 1.0);
         c.hardness = c.hardness.clamp(0.0, 1.0);
         c.spacing = c.spacing.clamp(0.01, 1.0);
+        c.pressure_sensitivity = c.pressure_sensitivity.clamp(0.2, 3.0);
+        c.min_size = c.min_size.clamp(0.0, 1.0);
+        c.min_opacity = c.min_opacity.clamp(0.0, 1.0);
         c.stabilizer = c.stabilizer.clamp(0.0, 0.95);
         c.jitter = c.jitter.clamp(0.0, 1.0);
+        c.hue_jitter = c.hue_jitter.clamp(0.0, 1.0);
+        c.sat_jitter = c.sat_jitter.clamp(0.0, 1.0);
+        c.val_jitter = c.val_jitter.clamp(0.0, 1.0);
         c.edge_boost = c.edge_boost.clamp(0.0, 1.0);
         if let Some(t) = &c.tip {
             if !t.valid() {
@@ -364,6 +569,9 @@ pub struct Dab {
     pub pencil: bool,
     /// Watercolor-style rim deposit (copied from config at build time).
     pub edge_boost: f32,
+    /// Tip orientation in radians (0 = upright). Only visible with a tip:
+    /// procedural dabs are rotationally symmetric.
+    pub rotation: f32,
 }
 
 /// Granulating ring profile peaking near dist 0.72 (watercolor edge).
@@ -457,6 +665,23 @@ fn mask_alpha(dist01: f32, hardness: f32, pencil: bool) -> f32 {
     }
 }
 
+/// Half-extent of a dab's footprint on the canvas, per axis. A tip's rotated
+/// rectangle is bounded by its own axis-aligned extent, so thin or turned
+/// tips do not pay for a square of their half-diagonal. Also used for the
+/// display dirty rect so partial refreshes cover every painted corner.
+pub fn dab_extent(dab: &Dab, tip: Option<&BrushTip>) -> (f32, f32) {
+    let radius = dab.size * 0.5;
+    let Some(t) = tip.filter(|t| t.valid()) else {
+        return (radius, radius);
+    };
+    let scale = dab.size / t.w.max(t.h) as f32;
+    let hx = t.w as f32 * 0.5 * scale;
+    let hy = t.h as f32 * 0.5 * scale;
+    let (s, c) = (t.rotation + dab.rotation).sin_cos();
+    let (s, c) = (s.abs(), c.abs());
+    (hx * c + hy * s, hx * s + hy * c)
+}
+
 /// Rasterize one dab onto straight-alpha RGBA pixels. When `tip` is Some,
 /// the dab stamps the tip's alpha mask (scaled to the dab bounds) instead of
 /// the procedural disc; hardness still applies as an outer falloff.
@@ -466,47 +691,100 @@ pub fn apply_dab(
     canvas_h: u32,
     dab: &Dab,
     tip: Option<&BrushTip>,
+    clip: Option<&crate::selection::Selection>,
+) {
+    stamp_dab(pixels, canvas_w, canvas_h, dab, tip, clip, None);
+}
+
+/// [`apply_dab`] with an optional per-stroke coverage buffer (one byte per
+/// canvas pixel). With coverage, each pixel only takes the alpha by which this
+/// dab exceeds what earlier dabs of the same stroke already laid there. Dabs
+/// overlap heavily, so without this a 50% brush compounds to near-opaque in a
+/// few dabs; with it the stroke's core settles at exactly the brush opacity.
+pub fn stamp_dab(
+    pixels: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    dab: &Dab,
+    tip: Option<&BrushTip>,
+    clip: Option<&crate::selection::Selection>,
+    mut cover: Option<&mut [u8]>,
 ) {
     if dab.size < 0.5 || dab.opacity <= 0.0 {
         return;
     }
     let radius = dab.size * 0.5;
-    let x0 = ((dab.x - radius).floor() as i32).max(0);
-    let y0 = ((dab.y - radius).floor() as i32).max(0);
-    let x1 = ((dab.x + radius).ceil() as i32).min(canvas_w as i32 - 1);
-    let y1 = ((dab.y + radius).ceil() as i32).min(canvas_h as i32 - 1);
+    // A tip keeps its aspect ratio: its longest side spans the dab diameter,
+    // centred on the dab and turned by the authored + stroke angle.
+    let tip = tip.filter(|t| t.valid());
+    let (sin_r, cos_r) = tip
+        .map(|t| (t.rotation + dab.rotation).sin_cos())
+        .unwrap_or((0.0, 1.0));
+    let tip_scale = tip.map(|t| dab.size / t.w.max(t.h) as f32).unwrap_or(1.0);
+    let (reach_x, reach_y) = dab_extent(dab, tip);
+    let x0 = ((dab.x - reach_x).floor() as i32).max(0);
+    let y0 = ((dab.y - reach_y).floor() as i32).max(0);
+    let x1 = ((dab.x + reach_x).ceil() as i32).min(canvas_w as i32 - 1);
+    let y1 = ((dab.y + reach_y).ceil() as i32).min(canvas_h as i32 - 1);
     if x1 < x0 || y1 < y0 {
         return;
     }
     let w = canvas_w as usize;
     for py in y0..=y1 {
         for px in x0..=x1 {
-            // Sample at pixel center.
-            let dx = (px as f32 + 0.5 - dab.x) / radius;
-            let dy = (py as f32 + 0.5 - dab.y) / radius;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist >= 1.0 {
-                continue;
-            }
-            let mut m = (mask_alpha(dist, dab.hardness, dab.pencil) * (1.0 - dab.edge_boost)
-                + ring_alpha(dist) * dab.edge_boost)
-                * dab.opacity;
-            if let Some(t) = tip {
-                if t.valid() {
-                    let u = (((px as f32 + 0.5 - (dab.x - radius)) / dab.size * t.w as f32) as i32)
-                        .clamp(0, t.w as i32 - 1);
-                    let v = (((py as f32 + 0.5 - (dab.y - radius)) / dab.size * t.h as f32) as i32)
-                        .clamp(0, t.h as i32 - 1);
-                    // Tip mask replaces the procedural falloff (the tip image
-                    // carries its own edge); keep the circular dab bound.
-                    m = t.alpha[(v as usize * t.w as usize + u as usize)] as f32 / 255.0
-                        * dab.opacity;
+            // Offset from the dab centre, sampled at the pixel centre.
+            let ox = px as f32 + 0.5 - dab.x;
+            let oy = py as f32 + 0.5 - dab.y;
+            let m = match tip {
+                Some(t) => {
+                    // Rotate into the tip's frame and read its mask. The tip
+                    // image carries its own edge, so no procedural falloff.
+                    let ux = ox * cos_r + oy * sin_r;
+                    let uy = -ox * sin_r + oy * cos_r;
+                    let tu = ux / tip_scale + t.w as f32 * 0.5;
+                    let tv = uy / tip_scale + t.h as f32 * 0.5;
+                    if tu < 0.0 || tv < 0.0 || tu >= t.w as f32 || tv >= t.h as f32 {
+                        continue;
+                    }
+                    t.alpha[tv as usize * t.w as usize + tu as usize] as f32 / 255.0
+                        * dab.opacity
+                }
+                None => {
+                    let dist = (ox * ox + oy * oy).sqrt() / radius;
+                    if dist >= 1.0 {
+                        continue;
+                    }
+                    (mask_alpha(dist, dab.hardness, dab.pencil) * (1.0 - dab.edge_boost)
+                        + ring_alpha(dist) * dab.edge_boost)
+                        * dab.opacity
+                }
+            };
+            // A live selection clips everything it covers (both painting
+            // and erasing), so strokes never escape the selected area.
+            if let Some(sel) = clip {
+                if !sel.covers(px, py) {
+                    continue;
                 }
             }
             if m <= 0.003 {
                 continue;
             }
             let i = (py as usize * w + px as usize) * 4;
+            let m = match cover.as_deref_mut() {
+                Some(c) => {
+                    let Some(slot) = c.get_mut(py as usize * w + px as usize) else {
+                        continue;
+                    };
+                    let old = *slot as f32 / 255.0;
+                    if m <= old + 0.003 {
+                        continue;
+                    }
+                    *slot = (m * 255.0).round().clamp(0.0, 255.0) as u8;
+                    // Alpha this dab adds on top of what is already laid.
+                    (m - old) / (1.0 - old).max(1e-6)
+                }
+                None => m,
+            };
             if dab.eraser {
                 // Dst-out: scale alpha (and premultiplied color implicitly).
                 let da = pixels[i + 3] as f32 / 255.0;
@@ -575,9 +853,35 @@ pub fn build_dabs(
     p1: f32,
 ) -> Vec<Dab> {
     let cfg = cfg.sanitized();
-    let spacing_px = (cfg.size * cfg.spacing).clamp(0.75, 64.0);
+    // Spacing follows the pressure-shaped size (averaged over the segment): a
+    // spacing fixed to the full diameter turns a tapering tip into a dotted line
+    // once the dabs shrink toward `min_size`.
+    let m0 = pressure_size_mul(&cfg, p0.clamp(0.0, 1.0));
+    let m1 = pressure_size_mul(&cfg, p1.clamp(0.0, 1.0));
+    let spacing_px = (cfg.size * 0.5 * (m0 + m1) * cfg.spacing).clamp(0.5, 64.0);
     let pts = interpolate_points(x0, y0, x1, y1, spacing_px);
     let n = pts.len().max(1);
+    // Tips whose file authored a rotation turn to follow the segment direction.
+    let follow = cfg.tip.as_ref().is_some_and(BrushTip::turns_with_stroke);
+    let (sdx, sdy) = (x1 - x0, y1 - y0);
+    let rot = if follow && (sdx != 0.0 || sdy != 0.0) {
+        sdy.atan2(sdx)
+    } else {
+        0.0
+    };
+    // Color dynamics: per-dab HSV variation around the base color. Hue
+    // moves in fractions of the hue circle; saturation/value move in their
+    // own range (both clamped so a dab never leaves valid HSV space).
+    let (cj_h, cj_s, cj_v) = (
+        cfg.hue_jitter > 0.0,
+        cfg.sat_jitter > 0.0,
+        cfg.val_jitter > 0.0,
+    );
+    let (base_h, base_s, base_v) = if cj_h || cj_s || cj_v {
+        crate::common::rgb_to_hsv(cfg.color[0], cfg.color[1], cfg.color[2])
+    } else {
+        (0.0, 0.0, 0.0)
+    };
     pts.into_iter()
         .enumerate()
         .map(|(i, (x, y))| {
@@ -587,16 +891,11 @@ pub fn build_dabs(
                 (i + 1) as f32 / n as f32
             };
             let p = (p0 + (p1 - p0) * t).clamp(0.0, 1.0);
-            let size_mul = if cfg.pressure_size {
-                0.15 + 0.85 * p
-            } else {
-                1.0
-            };
-            let op_mul = if cfg.pressure_opacity {
-                0.08 + 0.92 * p
-            } else {
-                1.0
-            };
+            // Pressure maps to size/opacity between a configurable floor and
+            // full: at zero pressure the stroke reaches `min_size`/`min_opacity`
+            // (both default 0, so it tapers to a point and fades out).
+            let size_mul = pressure_size_mul(&cfg, p);
+            let op_mul = pressure_opacity_mul(&cfg, p);
             // Deterministic per-dab jitter (position/size/opacity).
             let (jx, jy, js, jo) = if cfg.jitter > 0.0 {
                 let hx = hash01(x.to_bits(), y.to_bits().wrapping_add(i as u32));
@@ -614,16 +913,50 @@ pub fn build_dabs(
             } else {
                 (0.0, 0.0, 1.0, 1.0)
             };
+            // Deterministic per-dab color variation (color dynamics).
+            let color = if cj_h || cj_s || cj_v {
+                let seed = (i as u32).wrapping_mul(3).wrapping_add(2);
+                // Distinct hash streams per axis; names avoid the size/opacity
+                // jitter bindings (js/jo) still live further out.
+                let (hh, hs, hv) = (
+                    hash01(x.to_bits(), y.to_bits().wrapping_add(seed)),
+                    hash01(y.to_bits(), x.to_bits().wrapping_add(seed.wrapping_add(1))),
+                    hash01(
+                        x.to_bits().wrapping_add(0x5bf0_3635),
+                        y.to_bits().wrapping_add(seed.wrapping_add(2)),
+                    ),
+                );
+                let h = if cj_h {
+                    base_h + (hh - 0.5) * 360.0 * cfg.hue_jitter
+                } else {
+                    base_h
+                };
+                let s = if cj_s {
+                    (base_s + (hs - 0.5) * cfg.sat_jitter).clamp(0.0, 1.0)
+                } else {
+                    base_s
+                };
+                let v = if cj_v {
+                    (base_v + (hv - 0.5) * cfg.val_jitter).clamp(0.0, 1.0)
+                } else {
+                    base_v
+                };
+                let rgb = crate::common::hsv_to_rgb(h, s, v);
+                [rgb[0], rgb[1], rgb[2], cfg.color[3]]
+            } else {
+                cfg.color
+            };
             Dab {
                 x: x + jx,
                 y: y + jy,
                 size: (cfg.size * size_mul * js).clamp(0.5, 500.0),
                 opacity: (cfg.opacity * op_mul * jo).clamp(0.0, 1.0),
                 hardness: cfg.hardness,
-                color: cfg.color,
+                color,
                 eraser: tool.is_eraser(),
                 pencil: matches!(tool, BrushTool::Pencil),
                 edge_boost: cfg.edge_boost,
+                rotation: rot,
             }
         })
         .collect()
@@ -787,10 +1120,15 @@ pub fn rasterize_shape(
         (x1.ceil() - x0.floor()).max(0.0) as u32,
         (y1.ceil() - y0.floor()).max(0.0) as u32,
     );
-    let bcfg = BrushConfig { color, ..cfg };
+    // Shapes have no pen pressure, so they keep the configured size.
+    let bcfg = BrushConfig {
+        color,
+        pressure_size: false,
+        ..cfg
+    };
     let mut stroke_seg = |ax: f32, ay: f32, bx: f32, by: f32| {
         for d in &build_dabs(BrushTool::Brush, &bcfg, ax, ay, 1.0, bx, by, 1.0) {
-            apply_dab(pixels, w, h, d, bcfg.tip.as_ref());
+            apply_dab(pixels, w, h, d, bcfg.tip.as_ref(), None);
         }
     };
     match kind {
@@ -850,6 +1188,8 @@ pub fn rasterize_shape(
 }
 
 /// Simple contiguous flood fill on a layer (4-connected, tolerance on RGBA).
+/// The fill is src-over blended at `opacity`, so a partial value leaves the
+/// pixels underneath visible.
 pub fn flood_fill(
     pixels: &mut [u8],
     w: u32,
@@ -858,6 +1198,7 @@ pub fn flood_fill(
     sy: i32,
     fill: [u8; 4],
     tolerance: u8,
+    opacity: f32,
 ) -> usize {
     if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
         return 0;
@@ -895,7 +1236,7 @@ pub fn flood_fill(
         if !is_match(pixels, i) {
             continue;
         }
-        pixels[i..i + 4].copy_from_slice(&fill);
+        blend_over(&mut pixels[i..i + 4], fill, opacity);
         filled += 1;
         // Bound work: never fill more than the whole canvas.
         if filled > w as usize * h as usize {
@@ -913,6 +1254,174 @@ pub fn flood_fill(
 mod tests {
     use super::*;
 
+    fn dab_at(x: f32, y: f32, rotation: f32) -> Dab {
+        Dab {
+            x,
+            y,
+            size: 10.0,
+            opacity: 1.0,
+            hardness: 1.0,
+            color: [0, 0, 0, 255],
+            eraser: false,
+            pencil: false,
+            edge_boost: 0.0,
+            rotation,
+        }
+    }
+
+    #[test]
+    fn mirror_off_adds_nothing() {
+        let d = [dab_at(3.0, 4.0, 0.0)];
+        assert!(mirror_dabs(&d, MirrorMode::Off, (50.0, 25.0), None).is_empty());
+    }
+
+    #[test]
+    fn mirror_positions_across_centre() {
+        let d = [dab_at(30.0, 10.0, 0.0)];
+        let c = (50.0, 25.0);
+        let v = mirror_dabs(&d, MirrorMode::Vertical, c, None);
+        assert_eq!((v[0].x, v[0].y), (70.0, 10.0));
+        let hz = mirror_dabs(&d, MirrorMode::Horizontal, c, None);
+        assert_eq!((hz[0].x, hz[0].y), (30.0, 40.0));
+        let both = mirror_dabs(&d, MirrorMode::Both, c, None);
+        assert_eq!(both.len(), 3);
+        assert_eq!((both[2].x, both[2].y), (70.0, 40.0));
+    }
+
+    #[test]
+    fn mirror_follows_moved_axis() {
+        // Axis at x = 20 maps x = 30 to x = 10; y = 5 maps y = 10 to y = 0.
+        let d = [dab_at(30.0, 10.0, 0.0)];
+        let v = mirror_dabs(&d, MirrorMode::Vertical, (20.0, 5.0), None);
+        assert_eq!((v[0].x, v[0].y), (10.0, 10.0));
+        let hz = mirror_dabs(&d, MirrorMode::Horizontal, (20.0, 5.0), None);
+        assert_eq!((hz[0].x, hz[0].y), (30.0, 0.0));
+    }
+
+    #[test]
+    fn mirror_reflects_turning_tip_heading() {
+        // Heading 0.3 rad on a tip with authored angle 0.2: total 0.5.
+        let d = [dab_at(30.0, 10.0, 0.3)];
+        let c = (50.0, 25.0);
+        let v = mirror_dabs(&d, MirrorMode::Vertical, c, Some(0.2));
+        let total = 0.2 + v[0].rotation;
+        assert!((total - (std::f32::consts::PI - 0.5)).abs() < 1e-5);
+        let hz = mirror_dabs(&d, MirrorMode::Horizontal, c, Some(0.2));
+        assert!(((0.2 + hz[0].rotation) + 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mirror_keeps_rotation_for_fixed_tip() {
+        let d = [dab_at(30.0, 10.0, 0.0)];
+        let v = mirror_dabs(&d, MirrorMode::Vertical, (50.0, 25.0), None);
+        assert!(v[0].rotation.abs() < 1e-6);
+    }
+
+    #[test]
+    fn stroke_ease_helpers_hold_their_ranges() {
+        // Smoothstep hits both ends exactly and never overshoots.
+        assert_eq!(smoothstep01(0.0), 0.0);
+        assert_eq!(smoothstep01(1.0), 1.0);
+        assert_eq!(smoothstep01(-1.0), 0.0);
+        let mut prev = 0.0;
+        for i in 1..=20 {
+            let v = smoothstep01(i as f32 / 20.0);
+            assert!(v >= prev && v <= 1.0);
+            prev = v;
+        }
+        // Ease length scales with brush size and stays within its clamps.
+        assert_eq!(stroke_ease_len(1.0), 3.0);
+        assert_eq!(stroke_ease_len(1000.0), 80.0);
+        assert!((stroke_ease_len(20.0) - 12.0).abs() < 1e-4);
+        // Start factor begins at the visible floor and reaches full size.
+        let f0 = stroke_ease_factor(0.0, 10.0);
+        assert!((f0 - 0.3).abs() < 1e-6, "first dab floor, got {f0}");
+        assert!((stroke_ease_factor(10.0, 10.0) - 1.0).abs() < 1e-6);
+        assert!((stroke_ease_factor(99.0, 10.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stroke_tail_tapers_to_nothing_along_heading() {
+        let last = Dab {
+            x: 10.0,
+            y: 10.0,
+            size: 20.0,
+            opacity: 1.0,
+            hardness: 0.8,
+            color: [0, 0, 0, 255],
+            eraser: false,
+            pencil: false,
+            edge_boost: 0.0,
+            rotation: 0.0,
+        };
+        let tail = stroke_tail_dabs(&last, (3.0, 0.0), 12.0);
+        assert!(!tail.is_empty());
+        // Runs forward along +x and never backtracks.
+        let mut prev_x = last.x;
+        for d in &tail {
+            assert!(d.x >= prev_x - 1e-4 && (d.y - 10.0).abs() < 1e-4);
+            prev_x = d.x;
+        }
+        // Shrinks and fades monotonically, ending essentially invisible.
+        let mut prev = (f32::MAX, f32::MAX);
+        for d in &tail {
+            assert!(d.size <= prev.0 + 1e-4 && d.opacity <= prev.1 + 1e-4);
+            prev = (d.size, d.opacity);
+        }
+        let end = tail.last().unwrap();
+        assert!(end.opacity < 0.01 && end.size < 0.6, "end {:?}", (end.size, end.opacity));
+        // No heading or no length means no tail.
+        assert!(stroke_tail_dabs(&last, (0.0, 0.0), 12.0).is_empty());
+        assert!(stroke_tail_dabs(&last, (1.0, 0.0), 0.0).is_empty());
+    }
+
+    #[test]
+    fn pressure_size_grows_past_configured_size() {
+        let cfg = BrushConfig {
+            pressure_size: true,
+            min_size: 0.1,
+            ..BrushConfig::default()
+        };
+        assert!((pressure_size_mul(&cfg, 0.0) - 0.1).abs() < 1e-6, "floor at zero");
+        assert!(
+            (pressure_size_mul(&cfg, PRESSURE_SIZE_KNEE) - 1.0).abs() < 1e-6,
+            "configured size at the knee"
+        );
+        assert!(
+            (pressure_size_mul(&cfg, 1.0) - PRESSURE_SIZE_MAX).abs() < 1e-6,
+            "full press reaches the max"
+        );
+        let mut prev = -1.0;
+        for i in 0..=100 {
+            let m = pressure_size_mul(&cfg, i as f32 / 100.0);
+            assert!(m >= prev - 1e-6, "monotonic at step {i}");
+            prev = m;
+        }
+        let off = BrushConfig {
+            pressure_size: false,
+            ..BrushConfig::default()
+        };
+        assert_eq!(pressure_size_mul(&off, 1.0), 1.0, "no change when pressure→size is off");
+    }
+
+    #[test]
+    fn default_pressure_defaults_match_tuned_values() {
+        let cfg = BrushConfig::default();
+        assert!((cfg.pressure_sensitivity - 0.85).abs() < 1e-6);
+        assert!((cfg.min_size - 0.1).abs() < 1e-6, "smallest size is 10%");
+        assert!(!cfg.pressure_opacity, "opacity by pressure is off by default");
+        assert!(cfg.pressure_size);
+        // The default curve sits inside the 0.70..=1.0 range the user tuned.
+        assert_eq!(apply_pressure_curve(1.0, cfg.pressure_sensitivity), 1.0);
+        assert_eq!(apply_pressure_curve(0.0, cfg.pressure_sensitivity), 0.0);
+        for raw in [0.1, 0.3, 0.5, 0.8] {
+            let mapped = apply_pressure_curve(raw, cfg.pressure_sensitivity);
+            assert!(mapped > 0.0 && mapped <= 1.0, "raw {raw} -> {mapped}");
+        }
+        // Linear passes raw pressure straight through.
+        assert_eq!(apply_pressure_curve(0.42, 1.0), 0.42);
+    }
+
     #[test]
     fn interpolation_no_gaps() {
         let pts = interpolate_points(0.0, 0.0, 100.0, 0.0, 5.0);
@@ -922,6 +1431,74 @@ mod tests {
             let dy = w[1].1 - w[0].1;
             assert!((dx * dx + dy * dy).sqrt() <= 5.01);
         }
+    }
+
+    #[test]
+    fn pressure_floor_controls_taper_and_fade() {
+        // Zero pressure must reach the configured floor: a zero floor tapers
+        // to a point (the 0.5 px dab clamp) and fades to fully transparent.
+        let cfg = BrushConfig {
+            size: 100.0,
+            opacity: 1.0,
+            pressure_size: true,
+            pressure_opacity: true,
+            min_size: 0.0,
+            min_opacity: 0.0,
+            ..Default::default()
+        };
+        let dabs = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(!dabs.is_empty());
+        assert!(dabs.iter().all(|d| d.size <= 0.5 + 1e-6), "tapers to a point");
+        assert!(dabs.iter().all(|d| d.opacity <= 1e-6), "fades out");
+
+        // A raised floor keeps a visible core at zero pressure.
+        let cfg = BrushConfig {
+            min_size: 0.5,
+            min_opacity: 0.4,
+            ..cfg
+        };
+        let dabs = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        assert!((dabs[0].size - 50.0).abs() < 1.0, "half of a 100 px brush");
+        assert!((dabs[0].opacity - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stroke_coverage_caps_overlapping_dabs_at_opacity() {
+        let dab = |x: f32| Dab {
+            x,
+            y: 16.0,
+            size: 12.0,
+            opacity: 0.5,
+            hardness: 1.0,
+            color: [255, 0, 0, 255],
+            eraser: false,
+            pencil: false,
+            edge_boost: 0.0,
+            rotation: 0.0,
+        };
+        // Nine dabs one pixel apart: a plain stamp compounds toward opaque...
+        let mut plain = vec![0u8; 32 * 32 * 4];
+        for k in 0..9 {
+            apply_dab(&mut plain, 32, 32, &dab(14.0 + k as f32 * 0.25), None, None);
+        }
+        let plain_a = plain[(16 * 32 + 16) * 4 + 3];
+        assert!(plain_a > 230, "compounding baseline reached {plain_a}");
+        // ...while with a stroke coverage buffer the core stays at 50%.
+        let mut px = vec![0u8; 32 * 32 * 4];
+        let mut cover = vec![0u8; 32 * 32];
+        for k in 0..9 {
+            stamp_dab(
+                &mut px,
+                32,
+                32,
+                &dab(14.0 + k as f32 * 0.25),
+                None,
+                None,
+                Some(&mut cover),
+            );
+        }
+        let a = px[(16 * 32 + 16) * 4 + 3];
+        assert!((a as i32 - 128).abs() <= 3, "stroke core alpha {a} should be ~50%");
     }
 
     #[test]
@@ -937,8 +1514,9 @@ mod tests {
             eraser: false,
             pencil: false,
             edge_boost: 0.0,
+            rotation: 0.0,
         };
-        apply_dab(&mut px, 32, 32, &dab, None);
+        apply_dab(&mut px, 32, 32, &dab, None, None);
         let c = (16 * 32 + 16) * 4;
         assert!(px[c + 3] > 200);
         assert!(px[c] > 200);
@@ -957,8 +1535,9 @@ mod tests {
             eraser: false,
             pencil: false,
             edge_boost: 0.0,
+            rotation: 0.0,
         };
-        apply_dab(&mut px, 8, 8, &dab, None);
+        apply_dab(&mut px, 8, 8, &dab, None, None);
         assert!(px.iter().all(|&v| v == 0));
     }
 
@@ -975,8 +1554,9 @@ mod tests {
             eraser: true,
             pencil: false,
             edge_boost: 0.0,
+            rotation: 0.0,
         };
-        apply_dab(&mut px, 16, 16, &dab, None);
+        apply_dab(&mut px, 16, 16, &dab, None, None);
         let c = (8 * 16 + 8) * 4;
         assert!(px[c + 3] < 50);
     }
@@ -1004,7 +1584,7 @@ mod tests {
                 px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
             }
         }
-        let n = flood_fill(&mut px, 8, 8, 4, 4, [255, 0, 0, 255], 0);
+        let n = flood_fill(&mut px, 8, 8, 4, 4, [255, 0, 0, 255], 0, 1.0);
         assert_eq!(n, 36);
     }
 
@@ -1203,8 +1783,9 @@ mod tests {
             eraser: false,
             pencil: false,
             edge_boost: 0.85,
+            rotation: 0.0,
         };
-        apply_dab(&mut px, 32, 32, &dab, None);
+        apply_dab(&mut px, 32, 32, &dab, None, None);
         let center = px[(16 * 32 + 16) * 4 + 3] as f32;
         // ~0.72 radius ≈ 7.5px from center: sample (23,16).
         let rim = px[(16 * 32 + 23) * 4 + 3] as f32;
@@ -1226,6 +1807,7 @@ mod tests {
             w: 4,
             h: 4,
             alpha,
+            rotation: 0.0,
         };
         let mut px = vec![0u8; 32 * 32 * 4];
         let dab = Dab {
@@ -1238,11 +1820,258 @@ mod tests {
             eraser: false,
             pencil: false,
             edge_boost: 0.0,
+            rotation: 0.0,
         };
-        apply_dab(&mut px, 32, 32, &dab, Some(&tip));
+        apply_dab(&mut px, 32, 32, &dab, Some(&tip), None);
         // Bottom-right quadrant of the dab bounds painted, top-left empty.
         assert!(px[(17 * 32 + 17) * 4 + 3] > 0);
         assert_eq!(px[(13 * 32 + 13) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn tip_rotation_follows_stroke_direction() {
+        // Asymmetric tip: opaque on the right half only.
+        let mut alpha = vec![0u8; 8 * 8];
+        for y in 0..8 {
+            for x in 4..8 {
+                alpha[y * 8 + x] = 255;
+            }
+        }
+        let tip = BrushTip {
+            name: "half".into(),
+            w: 8,
+            h: 8,
+            alpha,
+            rotation: 0.0,
+        };
+        let dab = |rot: f32| Dab {
+            x: 16.0,
+            y: 16.0,
+            size: 16.0,
+            opacity: 1.0,
+            hardness: 0.5,
+            color: [255, 0, 0, 255],
+            eraser: false,
+            pencil: false,
+            edge_boost: 0.0,
+            rotation: rot,
+        };
+        let mut px = vec![0u8; 32 * 32 * 4];
+        apply_dab(&mut px, 32, 32, &dab(0.0), Some(&tip), None);
+        let at = |x: usize, y: usize| px[(y * 32 + x) * 4 + 3];
+        assert!(at(21, 16) > 200, "upright: right half paints");
+        assert!(at(11, 16) < 40, "upright: left half clear");
+
+        let mut px2 = vec![0u8; 32 * 32 * 4];
+        apply_dab(&mut px2, 32, 32, &dab(std::f32::consts::PI), Some(&tip), None);
+        let at2 = |x: usize, y: usize| px2[(y * 32 + x) * 4 + 3];
+        assert!(at2(11, 16) > 200, "rotated: left half paints");
+        assert!(at2(21, 16) < 40, "rotated: right half clear");
+    }
+
+    #[test]
+    fn tip_quarter_turn_maps_the_opposite_side() {
+        // The engine's rotation convention: a positive angle turns the tip
+        // clockwise on screen (y grows downward), so a right-facing quarter
+        // painted at +90 deg ends up below the dab centre, and at -90 deg
+        // above it. This is what makes Photoshop's counter-clockwise `Angl`
+        // import as the negated angle (see formats::abr_brush_to_preset).
+        let mut alpha = vec![0u8; 8 * 8];
+        for y in 0..8 {
+            for x in 4..8 {
+                alpha[y * 8 + x] = 255;
+            }
+        }
+        let tip = BrushTip {
+            name: "half".into(),
+            w: 8,
+            h: 8,
+            alpha,
+            rotation: 0.0,
+        };
+        let dab = |rot: f32| Dab {
+            x: 16.0,
+            y: 16.0,
+            size: 16.0,
+            opacity: 1.0,
+            hardness: 0.5,
+            color: [255, 0, 0, 255],
+            eraser: false,
+            pencil: false,
+            edge_boost: 0.0,
+            rotation: rot,
+        };
+        // +90 deg (clockwise): right half paints below the centre.
+        let mut px = vec![0u8; 32 * 32 * 4];
+        apply_dab(&mut px, 32, 32, &dab(std::f32::consts::FRAC_PI_2), Some(&tip), None);
+        let at = |x: usize, y: usize| px[(y * 32 + x) * 4 + 3];
+        assert!(at(16, 21) > 200, "+90: below the centre paints");
+        assert!(at(16, 11) < 40, "+90: above the centre clear");
+        // -90 deg (counter-clockwise): mirrored.
+        let mut px2 = vec![0u8; 32 * 32 * 4];
+        apply_dab(&mut px2, 32, 32, &dab(-std::f32::consts::FRAC_PI_2), Some(&tip), None);
+        let at2 = |x: usize, y: usize| px2[(y * 32 + x) * 4 + 3];
+        assert!(at2(16, 11) > 200, "-90: above the centre paints");
+        assert!(at2(16, 21) < 40, "-90: below the centre clear");
+    }
+
+    #[test]
+    fn build_dabs_turns_only_tips_with_an_authored_angle() {
+        let mut cfg = test_cfg();
+        let bar = BrushTip {
+            name: "bar".into(),
+            w: 8,
+            h: 2,
+            alpha: vec![255; 16],
+            rotation: 0.0,
+        };
+        cfg.tip = Some(bar);
+        // No authored angle: the tip stays fixed for every stroke direction.
+        let v = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 0.0, 40.0, 1.0);
+        assert!(v.iter().all(|d| d.rotation.abs() < 1e-6));
+        cfg.tip.as_mut().unwrap().rotation = 0.2;
+        // Authored angle: horizontal stroke -> 0, vertical stroke -> 90 degrees.
+        let h = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 40.0, 0.0, 1.0);
+        assert!(h.iter().all(|d| d.rotation.abs() < 1e-6));
+        let v = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 0.0, 40.0, 1.0);
+        let want = std::f32::consts::FRAC_PI_2;
+        assert!(v.iter().all(|d| (d.rotation - want).abs() < 1e-4));
+        cfg.tip = None;
+        let none = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 0.0, 40.0, 1.0);
+        assert!(none.iter().all(|d| d.rotation.abs() < 1e-6));
+    }
+
+    #[test]
+    fn tip_authored_rotation_is_applied() {
+        // ABR tips carry an authored angle (Photoshop `Angl`); it must be
+        // honoured or imports sit at the wrong orientation.
+        let mut alpha = vec![0u8; 8 * 8];
+        for y in 0..8 {
+            for x in 4..8 {
+                alpha[y * 8 + x] = 255;
+            }
+        }
+        let mut tip = BrushTip {
+            name: "half".into(),
+            w: 8,
+            h: 8,
+            alpha,
+            rotation: 0.0,
+        };
+        let dab = Dab {
+            x: 16.0,
+            y: 16.0,
+            size: 16.0,
+            opacity: 1.0,
+            hardness: 0.5,
+            color: [255, 0, 0, 255],
+            eraser: false,
+            pencil: false,
+            edge_boost: 0.0,
+            rotation: 0.0,
+        };
+        let mut px = vec![0u8; 32 * 32 * 4];
+        apply_dab(&mut px, 32, 32, &dab, Some(&tip), None);
+        let at = |x: usize, y: usize| px[(y * 32 + x) * 4 + 3];
+        assert!(at(21, 16) > 200, "unrotated tip: right half paints");
+        assert!(at(11, 16) < 40, "unrotated tip: left half clear");
+
+        tip.rotation = std::f32::consts::PI;
+        let mut px2 = vec![0u8; 32 * 32 * 4];
+        apply_dab(&mut px2, 32, 32, &dab, Some(&tip), None);
+        let at2 = |x: usize, y: usize| px2[(y * 32 + x) * 4 + 3];
+        assert!(at2(11, 16) > 200, "authored 180 deg: left half paints");
+        assert!(at2(21, 16) < 40, "authored 180 deg: right half clear");
+    }
+
+    #[test]
+    fn elongated_tip_keeps_its_aspect_ratio() {
+        // 4x1 bar: the long side spans the dab size, the short side keeps its
+        // ratio instead of being stretched into a square.
+        let tip = BrushTip {
+            name: "bar".into(),
+            w: 4,
+            h: 1,
+            alpha: vec![255; 4],
+            rotation: 0.0,
+        };
+        let dab = Dab {
+            x: 32.0,
+            y: 32.0,
+            size: 40.0,
+            opacity: 1.0,
+            hardness: 1.0,
+            color: [255, 0, 0, 255],
+            eraser: false,
+            pencil: false,
+            edge_boost: 0.0,
+            rotation: 0.0,
+        };
+        let mut px = vec![0u8; 64 * 64 * 4];
+        apply_dab(&mut px, 64, 64, &dab, Some(&tip), None);
+        let at = |x: usize, y: usize| px[(y * 64 + x) * 4 + 3];
+        assert!(at(47, 32) > 200, "long axis reaches the dab edge");
+        assert!(at(32, 36) > 200, "short axis is 10px thick");
+        assert!(at(32, 42) < 40, "short axis does not stretch to the dab size");
+    }
+
+    #[test]
+    fn only_tips_with_an_authored_angle_turn_with_the_stroke() {
+        let mut dot = BrushTip {
+            name: "dot".into(),
+            w: 8,
+            h: 8,
+            alpha: vec![255; 64],
+            rotation: 0.0,
+        };
+        // Even a tip that is not square must stay fixed without an authored angle.
+        dot.w = 4;
+        dot.alpha = vec![255; 32];
+        assert!(!dot.turns_with_stroke());
+        dot.rotation = 0.5;
+        assert!(dot.turns_with_stroke());
+    }
+
+    #[test]
+    fn dab_extent_covers_turned_corners_and_keeps_bars_thin() {
+        let square = BrushTip {
+            name: "sq".into(),
+            w: 8,
+            h: 8,
+            alpha: vec![255; 64],
+            rotation: 0.0,
+        };
+        let turned = Dab {
+            x: 0.0,
+            y: 0.0,
+            size: 40.0,
+            opacity: 1.0,
+            hardness: 1.0,
+            color: [0, 0, 0, 255],
+            eraser: false,
+            pencil: false,
+            edge_boost: 0.0,
+            rotation: std::f32::consts::FRAC_PI_4,
+        };
+        // A square turned 45° has corners at size/2 * sqrt(2) on both axes.
+        let (ex, ey) = dab_extent(&turned, Some(&square));
+        let corner = 20.0 * 2f32.sqrt();
+        assert!((ex - corner).abs() < 1e-3 && (ey - corner).abs() < 1e-3);
+
+        let bar = BrushTip {
+            name: "bar".into(),
+            w: 4,
+            h: 1,
+            alpha: vec![255; 4],
+            rotation: 0.0,
+        };
+        let flat = Dab {
+            rotation: 0.0,
+            ..turned
+        };
+        let (bx, by) = dab_extent(&flat, Some(&bar));
+        assert!((bx - 20.0).abs() < 1e-3, "long side spans the dab");
+        assert!((by - 5.0).abs() < 1e-3, "short side is 10px thick, got {by}");
     }
 
     #[test]
@@ -1261,6 +2090,42 @@ mod tests {
         cfg.jitter = 0.0;
         let c = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 50.0, 0.0, 1.0);
         assert!(c.iter().all(|d| d.y.abs() < 1e-6));
+    }
+
+    #[test]
+    fn color_jitter_varies_dab_colors() {
+        // Hue jitter spreads dabs across the hue circle deterministically.
+        let mut cfg = test_cfg();
+        cfg.hue_jitter = 1.0;
+        let a = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 80.0, 0.0, 1.0);
+        assert!(a.len() > 4);
+        let distinct: std::collections::HashSet<[u8; 4]> =
+            a.iter().map(|d| d.color).collect();
+        assert!(distinct.len() > 1, "hue jitter varies the dab color");
+        assert!(
+            a.iter().all(|d| d.color[3] == cfg.color[3]),
+            "alpha is never jittered"
+        );
+        // Deterministic: the same stroke paints the same colors.
+        let b = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 80.0, 0.0, 1.0);
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.color, y.color);
+        }
+        // Off by default: every dab keeps the base color.
+        cfg.hue_jitter = 0.0;
+        let plain = build_dabs(BrushTool::Brush, &cfg, 0.0, 0.0, 1.0, 80.0, 0.0, 1.0);
+        assert!(plain.iter().all(|d| d.color == cfg.color));
+        // Saturation/value jitter on a gray base moves brightness only.
+        let mut gray = test_cfg();
+        gray.color = [128, 128, 128, 255];
+        gray.val_jitter = 1.0;
+        let g = build_dabs(BrushTool::Brush, &gray, 0.0, 0.0, 1.0, 80.0, 0.0, 1.0);
+        let gd: std::collections::HashSet<[u8; 4]> = g.iter().map(|d| d.color).collect();
+        assert!(gd.len() > 1, "val jitter varies brightness");
+        assert!(
+            g.iter().all(|d| d.color[0] == d.color[1] && d.color[1] == d.color[2]),
+            "no hue introduced without hue jitter"
+        );
     }
 
     #[test]

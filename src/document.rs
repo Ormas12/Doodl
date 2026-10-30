@@ -113,6 +113,26 @@ pub struct Layer {
     /// Bumps on every pixel mutation; feeds the compositor below-cache key.
     #[serde(default)]
     pub gen: u64,
+    /// Group marker. Its own pixels stay transparent; the layers stacked
+    /// directly beneath it whose `parent` is this marker form the group.
+    #[serde(default)]
+    pub is_group: bool,
+    /// Id of the group marker this layer belongs to (members only).
+    #[serde(default)]
+    pub parent: Option<Uuid>,
+    /// Grayscale mask, row-major w*h. 255 = visible, 0 = hidden.
+    #[serde(default)]
+    pub mask: Option<Vec<u8>>,
+    #[serde(default = "default_true")]
+    pub mask_enabled: bool,
+    /// Clipping mask: this layer is only visible where the plain layer
+    /// directly beneath it is opaque (see [`Document::clip_base`]).
+    #[serde(default)]
+    pub clip_to_below: bool,
+}
+
+pub(crate) fn default_true() -> bool {
+    true
 }
 
 impl Layer {
@@ -131,7 +151,21 @@ impl Layer {
             blend: BlendMode::Normal,
             pixels,
             gen: 0,
+            is_group: false,
+            parent: None,
+            mask: None,
+            mask_enabled: true,
+            clip_to_below: false,
         })
+    }
+
+    /// Mask to apply when compositing, if one is set and enabled.
+    fn active_mask(&self) -> Option<&[u8]> {
+        if self.mask_enabled {
+            self.mask.as_deref()
+        } else {
+            None
+        }
     }
 
     pub fn transparent(w: u32, h: u32, name: impl Into<String>) -> ForgeResult<Self> {
@@ -269,6 +303,16 @@ impl Document {
                     l.name, l.opacity
                 )));
             }
+            if let Some(m) = &l.mask {
+                if m.len() != expect / 4 {
+                    return Err(ForgeError::Corrupt(format!(
+                        "layer '{}' mask has {} bytes, expected {}",
+                        l.name,
+                        m.len(),
+                        expect / 4
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -322,65 +366,114 @@ impl Document {
     pub fn add_layer(&mut self, name: Option<String>) -> Uuid {
         let n = self.layers.len() + 1;
         let name = name.unwrap_or_else(|| format!("Layer {n}"));
-        let layer = Layer::transparent(self.width, self.height, name).expect("dims already valid");
+        let mut layer = Layer::transparent(self.width, self.height, name).expect("dims already valid");
         let id = layer.id;
-        // Insert above active.
+        // Insert above active. A layer added above a group member joins that
+        // group; anywhere else it starts outside any group.
         let at = (self.active + 1).min(self.layers.len());
+        if self.layers.get(self.active).is_some_and(|l| !l.is_group) {
+            layer.parent = self.layers[self.active].parent;
+        }
         self.layers.insert(at, layer);
         self.active = at;
+        self.normalize_groups();
         self.bump_structure();
         id
     }
 
+    /// Removes the layer at `index`. Removing a group marker removes its
+    /// members too. Returns the layer that was at `index`.
     pub fn remove_layer(&mut self, index: usize) -> ForgeResult<Layer> {
-        if self.layers.len() <= 1 {
+        if index >= self.layers.len() {
+            return Err(ForgeError::History("Layer index out of range".to_string()));
+        }
+        let range = self.block_range(index);
+        if self.layers.len() - range.len() < 1 {
             return Err(ForgeError::History(
                 "Cannot delete the last layer".to_string(),
             ));
         }
-        if index >= self.layers.len() {
-            return Err(ForgeError::History("Layer index out of range".to_string()));
+        let removed: Vec<Layer> = self.layers.drain(range.clone()).collect();
+        let len = range.len();
+        if self.active >= range.end {
+            self.active -= len;
+        } else if self.active >= range.start {
+            self.active = range.start;
         }
-        let removed = self.layers.remove(index);
-        if self.active >= self.layers.len() {
-            self.active = self.layers.len() - 1;
-        } else if index < self.active {
-            self.active -= 1;
-        } else if index == self.active {
-            self.active = self.active.min(self.layers.len() - 1);
-        }
+        self.active = self.active.min(self.layers.len() - 1);
+        self.normalize_groups();
         self.bump_structure();
-        Ok(removed)
+        Ok(removed.into_iter().nth(index - range.start).expect("index in block"))
     }
 
+
+    /// Duplicates the layer at `index`. A group marker is duplicated together
+    /// with its members, placed above the original block. Returns the id of
+    /// the copy of `index`.
     pub fn duplicate_layer(&mut self, index: usize) -> ForgeResult<Uuid> {
         if index >= self.layers.len() {
             return Err(ForgeError::History("Layer index out of range".to_string()));
         }
-        let mut copy = self.layers[index].clone();
-        copy.id = Uuid::new_v4();
-        copy.name = format!("{} copy", self.layers[index].name);
-        let id = copy.id;
-        self.layers.insert(index + 1, copy);
-        self.active = index + 1;
+        let range = self.block_range(index);
+        let mut copies: Vec<Layer> = Vec::with_capacity(range.len());
+        let mut remap: Vec<(Uuid, Uuid)> = Vec::with_capacity(range.len());
+        for i in range.clone() {
+            let mut c = self.layers[i].clone();
+            let new_id = Uuid::new_v4();
+            remap.push((self.layers[i].id, new_id));
+            c.id = new_id;
+            copies.push(c);
+        }
+        for c in &mut copies {
+            if let Some(p) = c.parent {
+                if let Some((_, new)) = remap.iter().find(|(old, _)| *old == p) {
+                    c.parent = Some(*new);
+                }
+            }
+        }
+        let offset = index - range.start;
+        copies[offset].name = format!("{} copy", self.layers[index].name);
+        let target = copies[offset].id;
+        let at = range.end;
+        for (k, c) in copies.into_iter().enumerate() {
+            self.layers.insert(at + k, c);
+        }
+        self.active = at + offset;
+        self.normalize_groups();
         self.bump_structure();
-        Ok(id)
+        Ok(target)
     }
 
+
+    /// Moves the layer at `from` so its top (for a group, the marker) lands at
+    /// index `to` of the final list. A group marker moves together with its
+    /// members. A plain layer dropped directly above a group joins it.
     pub fn move_layer(&mut self, from: usize, to: usize) -> ForgeResult<()> {
         if from >= self.layers.len() || to >= self.layers.len() {
             return Err(ForgeError::History("Layer index out of range".to_string()));
         }
-        if from == to {
+        let range = self.block_range(from);
+        let len = range.len();
+        let at = (to + 1).saturating_sub(len);
+        if at == range.start {
             return Ok(());
         }
         let active_id = self.layers[self.active].id;
-        let layer = self.layers.remove(from);
-        self.layers.insert(to, layer);
+        let block: Vec<Layer> = self.layers.drain(range).collect();
+        let at = at.min(self.layers.len());
+        for (k, l) in block.into_iter().enumerate() {
+            self.layers.insert(at + k, l);
+        }
         self.active = self.find_layer(active_id).unwrap_or(0);
+        if len == 1 && !self.layers[at].is_group {
+            self.settle_membership(at);
+        }
+        self.normalize_groups();
         self.bump_structure();
         Ok(())
     }
+
+
 
     pub fn merge_down(&mut self, index: usize) -> ForgeResult<()> {
         // Merge layers[index] down onto layers[index-1]. Layers are stored
@@ -390,57 +483,263 @@ impl Document {
                 "Nothing below to merge with".to_string(),
             ));
         }
-        let top = self.layers[index].clone();
-        let below = &mut self.layers[index - 1];
-        if !top.visible {
-            // Merging an invisible layer is a no-op visually but we still
-            // remove it to match user expectation.
-            self.layers.remove(index);
-            self.active = (index - 1).min(self.layers.len() - 1);
-            self.bump_structure();
-            return Ok(());
+        if self.layers[index].is_group || self.layers[index - 1].is_group {
+            return Err(ForgeError::History(
+                "Groups can't be merged; ungroup first".to_string(),
+            ));
         }
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let eff = top.opacity.clamp(0.0, 1.0);
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                let sa = (top.pixels[i + 3] as f32 / 255.0) * eff;
-                if sa <= 0.0 {
-                    continue;
-                }
-                let sr = top.pixels[i] as f32 / 255.0;
-                let sg = top.pixels[i + 1] as f32 / 255.0;
-                let sb = top.pixels[i + 2] as f32 / 255.0;
-                let dr = below.pixels[i] as f32 / 255.0;
-                let dg = below.pixels[i + 1] as f32 / 255.0;
-                let db = below.pixels[i + 2] as f32 / 255.0;
-                let da = below.pixels[i + 3] as f32 / 255.0;
-                let (br, bg, bb) = (
-                    top.blend.blend_channel(sr, dr),
-                    top.blend.blend_channel(sg, dg),
-                    top.blend.blend_channel(sb, db),
-                );
-                let out_a = sa + da * (1.0 - sa);
-                let (or, og, ob) = if out_a > 1e-6 {
-                    (
-                        (br * sa + dr * da * (1.0 - sa)) / out_a,
-                        (bg * sa + dg * da * (1.0 - sa)) / out_a,
-                        (bb * sa + db * da * (1.0 - sa)) / out_a,
-                    )
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
-                below.pixels[i] = (or.clamp(0.0, 1.0) * 255.0).round() as u8;
-                below.pixels[i + 1] = (og.clamp(0.0, 1.0) * 255.0).round() as u8;
-                below.pixels[i + 2] = (ob.clamp(0.0, 1.0) * 255.0).round() as u8;
-                below.pixels[i + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
+        let top = self.layers[index].clone();
+        if top.visible && top.opacity > 0.0 {
+            let w = self.width as usize;
+            let full = IRect::new(0, 0, self.width, self.height);
+            let clip_px = self.clip_base(index).map(|b| self.layers[b].pixels.clone());
+            let src = Src {
+                pixels: &top.pixels,
+                w,
+                org: (0, 0),
+                eff: top.opacity.clamp(0.0, 1.0),
+                blend: top.blend,
+                mask: top.active_mask(),
+                clip: clip_px.as_deref(),
+            };
+            blend_rect(&mut self.layers[index - 1].pixels, &full, w, &src);
         }
         self.layers.remove(index);
         self.active = (index - 1).min(self.layers.len() - 1);
+        self.normalize_groups();
         self.bump_structure();
+        Ok(())
+    }
+
+    /// Re-validates group membership after a structural edit. A member must
+    /// sit directly beneath its marker or beneath another member of the same
+    /// group; anything else becomes ungrouped. Markers never belong to a group.
+    pub fn normalize_groups(&mut self) {
+        let mut expect: Option<Uuid> = None;
+        for l in self.layers.iter_mut().rev() {
+            if l.is_group {
+                l.parent = None;
+                expect = Some(l.id);
+            } else if l.parent.is_some() && l.parent == expect {
+                // Valid member: the run continues below it.
+            } else {
+                l.parent = None;
+                expect = None;
+            }
+        }
+    }
+
+    /// Index range that moves, removes or duplicates together with the layer
+    /// at `i`: a group marker brings its members along, anything else is alone.
+    fn block_range(&self, i: usize) -> std::ops::Range<usize> {
+        if !self.layers[i].is_group {
+            return i..i + 1;
+        }
+        let id = self.layers[i].id;
+        let mut s = i;
+        while s > 0 && !self.layers[s - 1].is_group && self.layers[s - 1].parent == Some(id) {
+            s -= 1;
+        }
+        s..i + 1
+    }
+
+    /// Gives plain layer `i` the group of the layer directly above it.
+    fn settle_membership(&mut self, i: usize) {
+        let parent = match self.layers.get(i + 1) {
+            Some(above) if above.is_group => Some(above.id),
+            Some(above) => above.parent,
+            None => None,
+        };
+        self.layers[i].parent = parent;
+    }
+
+    /// Wraps the plain layer at `index` in a new group marker placed above it.
+    pub fn new_group(&mut self, index: usize) -> ForgeResult<Uuid> {
+        if index >= self.layers.len() {
+            return Err(ForgeError::History("Layer index out of range".to_string()));
+        }
+        if self.layers[index].is_group || self.layers[index].parent.is_some() {
+            return Err(ForgeError::History(
+                "Pick a layer that isn't in a group".to_string(),
+            ));
+        }
+        let n = self.layers.iter().filter(|l| l.is_group).count() + 1;
+        let mut marker = Layer::transparent(self.width, self.height, format!("Group {n}"))
+            .expect("dims already valid");
+        marker.is_group = true;
+        let id = marker.id;
+        self.layers[index].parent = Some(id);
+        self.layers.insert(index + 1, marker);
+        self.active = index + 1;
+        self.normalize_groups();
+        self.bump_structure();
+        Ok(id)
+    }
+
+    /// Dissolves the group marker at `index`; its members stay in place as
+    /// ungrouped layers.
+    pub fn ungroup(&mut self, index: usize) -> ForgeResult<()> {
+        if index >= self.layers.len() || !self.layers[index].is_group {
+            return Err(ForgeError::History("Not a group".to_string()));
+        }
+        let id = self.layers[index].id;
+        self.layers.remove(index);
+        for l in &mut self.layers {
+            if l.parent == Some(id) {
+                l.parent = None;
+            }
+        }
+        self.active = self.active.min(self.layers.len() - 1);
+        if self.active > index {
+            self.active -= 1;
+        }
+        self.normalize_groups();
+        self.bump_structure();
+        Ok(())
+    }
+
+    /// Takes member `index` out of its group and places it directly above
+    /// the group's marker.
+    pub fn move_out_of_group(&mut self, index: usize) -> ForgeResult<()> {
+        let Some(marker_id) = self.layers.get(index).and_then(|l| l.parent) else {
+            return Err(ForgeError::History("Layer isn't in a group".to_string()));
+        };
+        let active_id = self.layers[self.active].id;
+        let mut layer = self.layers.remove(index);
+        layer.parent = None;
+        let marker_at = self
+            .find_layer(marker_id)
+            .ok_or_else(|| ForgeError::History("Group marker missing".to_string()))?;
+        self.layers.insert(marker_at + 1, layer);
+        self.active = self.find_layer(active_id).unwrap_or(0);
+        self.normalize_groups();
+        self.bump_structure();
+        Ok(())
+    }
+
+    /// Puts plain layer `index` into the group whose marker is `marker_id`,
+    /// directly beneath the marker.
+    pub fn move_into_group(&mut self, index: usize, marker_id: Uuid) -> ForgeResult<()> {
+        if index >= self.layers.len() {
+            return Err(ForgeError::History("Layer index out of range".to_string()));
+        }
+        let Some(marker_at) = self.find_layer(marker_id) else {
+            return Err(ForgeError::History("Group marker missing".to_string()));
+        };
+        if !self.layers[marker_at].is_group || marker_at == index {
+            return Err(ForgeError::History("Not a group".to_string()));
+        }
+        let active_id = self.layers[self.active].id;
+        let mut layer = self.layers.remove(index);
+        layer.parent = Some(marker_id);
+        let insert_at = if index < marker_at {
+            marker_at - 1
+        } else {
+            marker_at
+        };
+        self.layers.insert(insert_at, layer);
+        self.active = self.find_layer(active_id).unwrap_or(0);
+        self.normalize_groups();
+        self.bump_structure();
+        Ok(())
+    }
+
+    /// Sets a grayscale mask (w*h bytes, 255 = visible) on layer `index`.
+    pub fn set_mask(&mut self, index: usize, mask: Vec<u8>) -> ForgeResult<()> {
+        if index >= self.layers.len() {
+            return Err(ForgeError::History("Layer index out of range".to_string()));
+        }
+        if mask.len() != self.width as usize * self.height as usize {
+            return Err(ForgeError::History("Mask size doesn't match canvas".to_string()));
+        }
+        let l = &mut self.layers[index];
+        l.mask = Some(mask);
+        l.mask_enabled = true;
+        self.touch_layer(index);
+        Ok(())
+    }
+
+    /// Copies one byte per pixel of layer `index`'s mask inside `rect`
+    /// (canvas-clamped). Returns None when the layer has no mask.
+    pub fn mask_rect(&self, index: usize, rect: &IRect) -> Option<Vec<u8>> {
+        let mask = self.layers.get(index)?.mask.as_ref()?;
+        let w = self.width as usize;
+        let mut out = Vec::with_capacity(rect.w as usize * rect.h as usize);
+        for ry in 0..rect.h as usize {
+            let row = (rect.y as usize + ry) * w + rect.x as usize;
+            out.extend_from_slice(&mask[row..row + rect.w as usize]);
+        }
+        Some(out)
+    }
+
+    /// Writes one byte per pixel into layer `layer_idx`'s mask. `rect` must
+    /// be canvas-clamped. Used by mask-paint undo/redo and stroke commits.
+    pub fn put_mask_rect(&mut self, layer_idx: usize, rect: &IRect, data: &[u8]) -> ForgeResult<()> {
+        let clamped = rect
+            .clamp(self.width, self.height)
+            .ok_or_else(|| ForgeError::History("mask rect outside canvas".into()))?;
+        if clamped != *rect || data.len() != rect.w as usize * rect.h as usize {
+            return Err(ForgeError::History("mask rect must be clamped and sized to data".into()));
+        }
+        let w = self.width as usize;
+        let mask = self
+            .layers
+            .get_mut(layer_idx)
+            .and_then(|l| l.mask.as_mut())
+            .ok_or_else(|| ForgeError::History("Layer has no mask".into()))?;
+        let rw = rect.w as usize;
+        for ry in 0..rect.h as usize {
+            let row = (rect.y as usize + ry) * w + rect.x as usize;
+            mask[row..row + rw].copy_from_slice(&data[ry * rw..(ry + 1) * rw]);
+        }
+        self.touch_layer(layer_idx);
+        Ok(())
+    }
+
+    pub fn remove_mask(&mut self, index: usize) -> ForgeResult<()> {
+        self.with_mask(index, |l| {
+            l.mask = None;
+            l.mask_enabled = true;
+        })
+    }
+
+    pub fn set_mask_enabled(&mut self, index: usize, enabled: bool) -> ForgeResult<()> {
+        self.with_mask(index, |l| l.mask_enabled = enabled)
+    }
+
+    pub fn invert_mask(&mut self, index: usize) -> ForgeResult<()> {
+        self.with_mask(index, |l| {
+            if let Some(m) = l.mask.as_mut() {
+                for v in m.iter_mut() {
+                    *v = 255 - *v;
+                }
+            }
+        })
+    }
+
+    /// Bakes the mask into the layer's alpha and removes it.
+    pub fn apply_mask(&mut self, index: usize) -> ForgeResult<()> {
+        if index >= self.layers.len() || self.layers[index].is_group {
+            return Err(ForgeError::History("Layer can't take a mask".to_string()));
+        }
+        let l = &mut self.layers[index];
+        let Some(mask) = l.mask.take() else {
+            return Err(ForgeError::History("Layer has no mask".to_string()));
+        };
+        for (px, m) in l.pixels.chunks_exact_mut(4).zip(mask.iter()) {
+            px[3] = ((px[3] as u32 * *m as u32 + 127) / 255) as u8;
+        }
+        l.mask_enabled = true;
+        self.touch_layer(index);
+        Ok(())
+    }
+
+    fn with_mask(&mut self, index: usize, f: impl FnOnce(&mut Layer)) -> ForgeResult<()> {
+        if index >= self.layers.len() {
+            return Err(ForgeError::History("Layer index out of range".to_string()));
+        }
+        f(&mut self.layers[index]);
+        self.touch_layer(index);
         Ok(())
     }
 
@@ -488,6 +787,11 @@ impl Document {
                     }
                 }
             }
+            if let Some(m) = layer.mask.as_mut() {
+                for y in 0..h {
+                    m[y * w..(y + 1) * w].reverse();
+                }
+            }
         }
         self.touch_all();
     }
@@ -502,6 +806,15 @@ impl Document {
                 let b = (h - 1 - y) * row;
                 for k in 0..row {
                     layer.pixels.swap(a + k, b + k);
+                }
+            }
+            if let Some(m) = layer.mask.as_mut() {
+                for y in 0..h / 2 {
+                    let a = y * w;
+                    let b = (h - 1 - y) * w;
+                    for k in 0..w {
+                        m.swap(a + k, b + k);
+                    }
                 }
             }
         }
@@ -528,6 +841,15 @@ impl Document {
                 }
             }
             layer.pixels = np;
+            if let Some(m) = layer.mask.take() {
+                let mut nm = vec![0u8; c.w as usize * c.h as usize];
+                for ry in 0..c.h as usize {
+                    let s = (c.y as usize + ry) * old_w + c.x as usize;
+                    let d = ry * c.w as usize;
+                    nm[d..d + c.w as usize].copy_from_slice(&m[s..s + c.w as usize]);
+                }
+                layer.mask = Some(nm);
+            }
         }
         self.width = c.w;
         self.height = c.h;
@@ -538,97 +860,156 @@ impl Document {
 
     /// Full-document composite, bottom -> top, straight-alpha sRGB.
     pub fn composite(&self) -> Vec<u8> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let mut out = vec![0u8; w * h * 4];
-        let mut acc_r = vec![0f32; w * h];
-        let mut acc_g = vec![0f32; w * h];
-        let mut acc_b = vec![0f32; w * h];
-        let mut acc_a = vec![0f32; w * h];
-        for layer in &self.layers {
-            if !layer.visible {
-                continue;
-            }
-            let eff = layer.opacity.clamp(0.0, 1.0);
-            if eff <= 0.0 {
-                continue;
-            }
-            for y in 0..h {
-                for x in 0..w {
-                    let px = y * w + x;
-                    let i = px * 4;
-                    let sa = (layer.pixels[i + 3] as f32 / 255.0) * eff;
-                    if sa <= 0.0 {
-                        continue;
-                    }
-                    let sr = layer.pixels[i] as f32 / 255.0;
-                    let sg = layer.pixels[i + 1] as f32 / 255.0;
-                    let sb = layer.pixels[i + 2] as f32 / 255.0;
-                    let (br, bg, bb) = (
-                        layer.blend.blend_channel(sr, acc_r[px]),
-                        layer.blend.blend_channel(sg, acc_g[px]),
-                        layer.blend.blend_channel(sb, acc_b[px]),
-                    );
-                    let da = acc_a[px];
-                    let out_a = sa + da * (1.0 - sa);
-                    if out_a > 1e-6 {
-                        acc_r[px] = (br * sa + acc_r[px] * da * (1.0 - sa)) / out_a;
-                        acc_g[px] = (bg * sa + acc_g[px] * da * (1.0 - sa)) / out_a;
-                        acc_b[px] = (bb * sa + acc_b[px] * da * (1.0 - sa)) / out_a;
-                    }
-                    acc_a[px] = out_a;
-                }
-            }
-        }
-        for px in 0..w * h {
-            let i = px * 4;
-            out[i] = (acc_r[px].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[i + 1] = (acc_g[px].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[i + 2] = (acc_b[px].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[i + 3] = (acc_a[px].clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-        out
+        self.composite_fast()
     }
 
     /// Sample the composited image at canvas pixel coords.
     pub fn sample_composite(&self, x: i32, y: i32) -> Option<[u8; 4]> {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+        let (_, px) = self.composite_region(&IRect::new(x, y, 1, 1))?;
+        Some([px[0], px[1], px[2], px[3]])
+    }
+
+    /// Source description for one plain layer, or None when it contributes
+    /// nothing (hidden or zero opacity).
+    fn layer_src(&self, i: usize) -> Option<Src<'_>> {
+        let l = &self.layers[i];
+        let eff = l.opacity.clamp(0.0, 1.0);
+        if !l.visible || eff <= 0.0 {
             return None;
         }
-        // Composite on demand for a single pixel by walking layers.
-        let (mut r, mut g, mut b, mut a) = (0f32, 0f32, 0f32, 0f32);
-        for layer in &self.layers {
-            if !layer.visible {
-                continue;
-            }
-            let eff = layer.opacity.clamp(0.0, 1.0);
-            let i = (y as usize * self.width as usize + x as usize) * 4;
-            let sa = (layer.pixels[i + 3] as f32 / 255.0) * eff;
-            if sa <= 0.0 {
-                continue;
-            }
-            let sr = layer.pixels[i] as f32 / 255.0;
-            let sg = layer.pixels[i + 1] as f32 / 255.0;
-            let sb = layer.pixels[i + 2] as f32 / 255.0;
-            let (br, bg, bb) = (
-                layer.blend.blend_channel(sr, r),
-                layer.blend.blend_channel(sg, g),
-                layer.blend.blend_channel(sb, b),
-            );
-            let out_a = sa + a * (1.0 - sa);
-            if out_a > 1e-6 {
-                r = (br * sa + r * a * (1.0 - sa)) / out_a;
-                g = (bg * sa + g * a * (1.0 - sa)) / out_a;
-                b = (bb * sa + b * a * (1.0 - sa)) / out_a;
-            }
-            a = out_a;
+        let clip = match (l.clip_to_below, self.clip_base(i)) {
+            (_, Some(b)) => Some(self.layers[b].pixels.as_slice()),
+            (true, None) => return None,
+            (false, None) => None,
+        };
+        Some(Src {
+            pixels: &l.pixels,
+            w: self.width as usize,
+            org: (0, 0),
+            eff,
+            blend: l.blend,
+            mask: l.active_mask(),
+            clip,
+        })
+    }
+
+    /// Index of the layer that clips layer `i`, when clipping is enabled and
+    /// valid. A clipped layer with no valid base is hidden by `layer_src`.
+    pub fn clip_base(&self, i: usize) -> Option<usize> {
+        if !self.layers.get(i)?.clip_to_below {
+            return None;
         }
-        Some([
-            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
-        ])
+        self.clip_target(i)
+    }
+
+    /// True when layer `i` could clip to the layer beneath it.
+    pub fn can_clip_to_below(&self, i: usize) -> bool {
+        self.clip_target(i).is_some()
+    }
+
+    fn clip_target(&self, i: usize) -> Option<usize> {
+        let l = self.layers.get(i)?;
+        if l.is_group || i == 0 {
+            return None;
+        }
+        let b = &self.layers[i - 1];
+        if b.is_group || b.parent != l.parent {
+            return None;
+        }
+        Some(i - 1)
+    }
+
+    /// Enables or disables clipping to the layer beneath (undoable as structure).
+    pub fn set_clip_to_below(&mut self, index: usize, clip: bool) -> ForgeResult<()> {
+        if index >= self.layers.len() {
+            return Err(ForgeError::History("Layer index out of range".to_string()));
+        }
+        if clip && !self.can_clip_to_below(index) {
+            return Err(ForgeError::History(
+                "Layer has no plain layer beneath it to clip to".to_string(),
+            ));
+        }
+        self.layers[index].clip_to_below = clip;
+        self.bump_structure();
+        Ok(())
+    }
+
+    /// Splits the stack (bottom -> top) into draw steps. A group marker and
+    /// its contiguous members become one step so the group can be blended as
+    /// a unit. Orphaned members are drawn as plain layers.
+    fn draw_plan(&self) -> Vec<Draw> {
+        let n = self.layers.len();
+        let mut plan = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            let l = &self.layers[i];
+            if !l.is_group {
+                if let Some(p) = l.parent {
+                    let mut j = i;
+                    while j < n && !self.layers[j].is_group && self.layers[j].parent == Some(p) {
+                        j += 1;
+                    }
+                    if j < n && self.layers[j].is_group && self.layers[j].id == p {
+                        plan.push(Draw::Group {
+                            marker: j,
+                            members: i..j,
+                        });
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            plan.push(Draw::Layer(i));
+            i += 1;
+        }
+        plan
+    }
+
+    /// Composite canvas rect `c` (already clamped) bottom -> top. Returns
+    /// `c.w * c.h` straight-alpha RGBA pixels.
+    fn composite_rect(&self, c: &IRect) -> Vec<u8> {
+        let doc_w = self.width as usize;
+        let mut out = vec![0u8; c.w as usize * c.h as usize * 4];
+        for item in self.draw_plan() {
+            match item {
+                Draw::Layer(i) => {
+                    if let Some(src) = self.layer_src(i) {
+                        blend_rect(&mut out, c, doc_w, &src);
+                    }
+                }
+                Draw::Group { marker, members } => {
+                    let m = &self.layers[marker];
+                    if !m.visible || m.opacity <= 0.0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; out.len()];
+                    for i in members {
+                        if let Some(src) = self.layer_src(i) {
+                            blend_rect(&mut buf, c, doc_w, &src);
+                        }
+                    }
+                    let src = Src {
+                        pixels: &buf,
+                        w: c.w as usize,
+                        org: (c.x, c.y),
+                        eff: m.opacity.clamp(0.0, 1.0),
+                        blend: m.blend,
+                        mask: m.active_mask(),
+                        clip: None,
+                    };
+                    blend_rect(&mut out, c, doc_w, &src);
+                }
+            }
+        }
+        out
+    }
+
+    /// Blend plain layer `i` over a full-canvas buffer.
+    fn blend_layer_full(&self, dst: &mut [u8], i: usize) {
+        if let Some(src) = self.layer_src(i) {
+            let full = IRect::new(0, 0, self.width, self.height);
+            blend_rect(dst, &full, self.width as usize, &src);
+        }
     }
 
     /// Extract a rect of a layer's pixels (row-major RGBA).
@@ -704,6 +1085,10 @@ impl Document {
     /// plus `struct_rev`); the active layer and everything above it are
     /// always composited fresh, so stroke previews can never go stale.
     pub fn composite_cached(&self, cache: &mut BelowCache) -> Vec<u8> {
+        // Groups composite as units; the per-layer cache can't express that.
+        if self.layers.iter().any(|l| l.is_group) {
+            return self.composite_fast();
+        }
         let end = self.layers.len();
         let active = self.active.min(end.saturating_sub(1).max(0)).min(end);
         let below: Vec<_> = self.layers[..active.min(end)]
@@ -730,75 +1115,34 @@ impl Document {
         };
         if cache.key.as_ref() != Some(&key) {
             let mut flat = vec![0u8; self.width as usize * self.height as usize * 4];
-            for l in &self.layers[..active.min(end)] {
-                apply_layer_over_bytes(&mut flat, l);
+            for i in 0..active.min(end) {
+                self.blend_layer_full(&mut flat, i);
             }
             cache.below = flat;
             cache.key = Some(key);
         }
         let mut out = cache.below.clone();
-        if let Some(l) = self.layers.get(active) {
-            apply_layer_over_bytes(&mut out, l);
-        }
-        for l in &self.layers[active.saturating_add(1).min(end)..] {
-            apply_layer_over_bytes(&mut out, l);
+        for i in active.min(end)..end {
+            self.blend_layer_full(&mut out, i);
         }
         out
     }
 
-    /// Integer fast-path composite (Normal layers) with float fallback for
-    /// exotic blend modes. Matches [`Self::composite`] within ±2 LSB.
+    /// Full-canvas composite. Same result as [`Self::composite`]; kept as a
+    /// separate name for callers that want the integer path explicitly.
     pub fn composite_fast(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
-        for l in &self.layers {
-            apply_layer_over_bytes(&mut out, l);
-        }
-        out
+        self.composite_rect(&IRect::new(0, 0, self.width, self.height))
     }
 
-    /// Composite only `rect` (clamped to the canvas) with the same integer
-    /// path as [`Self::composite_fast`]. Returns the clamped rect and its
-    /// row-major straight-alpha pixels. Powers dirty-rect display refresh so
-    /// strokes never pay for a full-canvas composite.
+    /// Composite only `rect` (clamped to the canvas). Returns the clamped rect
+    /// and its row-major straight-alpha pixels. Powers dirty-rect display
+    /// refresh so strokes never pay for a full-canvas composite.
     pub fn composite_region(&self, rect: &IRect) -> Option<(IRect, Vec<u8>)> {
         let c = rect.clamp(self.width, self.height)?;
         if c.is_empty() {
             return None;
         }
-        let mut out = vec![0u8; c.w as usize * c.h as usize * 4];
-        let stride = self.width as usize;
-        for l in &self.layers {
-            if !l.visible {
-                continue;
-            }
-            let eff = l.opacity.clamp(0.0, 1.0);
-            if eff <= 0.0 {
-                continue;
-            }
-            if l.blend == BlendMode::Normal {
-                let sa_scale = (eff * 255.0).round() as u32;
-                for ry in 0..c.h {
-                    for rx in 0..c.w {
-                        let si = (((c.y + ry as i32) as usize) * stride
-                            + (c.x + rx as i32) as usize)
-                            * 4;
-                        let di = (ry as usize * c.w as usize + rx as usize) * 4;
-                        over_normal(&mut out[di..di + 4], &l.pixels[si..si + 4], sa_scale);
-                    }
-                }
-            } else {
-                for ry in 0..c.h {
-                    for rx in 0..c.w {
-                        let si = (((c.y + ry as i32) as usize) * stride
-                            + (c.x + rx as i32) as usize)
-                            * 4;
-                        let di = (ry as usize * c.w as usize + rx as usize) * 4;
-                        over_blend(&mut out[di..di + 4], &l.pixels[si..si + 4], l.blend, eff);
-                    }
-                }
-            }
-        }
-        Some((c, out))
+        Some((c, self.composite_rect(&c)))
     }
 }
 
@@ -820,25 +1164,69 @@ struct CacheKey {
     above: Vec<(Uuid, u64, bool, u32, BlendMode)>,
 }
 
-/// Blend one layer over a straight-alpha RGBA accumulator using integer
-/// src-over for Normal layers (fast in both opt and debug builds) and a
-/// per-pixel float path for exotic blend modes.
-fn apply_layer_over_bytes(dst: &mut [u8], layer: &Layer) {
-    if !layer.visible {
-        return;
-    }
-    let eff = layer.opacity.clamp(0.0, 1.0);
-    if eff <= 0.0 {
-        return;
-    }
-    if layer.blend == BlendMode::Normal {
-        let sa_scale = (eff * 255.0).round() as u32;
-        for (d, s) in dst.chunks_exact_mut(4).zip(layer.pixels.chunks_exact(4)) {
-            over_normal(d, s, sa_scale);
+/// One source for [`blend_rect`]: pixels sized `w` wide, placed at `org` in
+/// canvas space, with layer opacity and an optional doc-sized mask.
+struct Src<'a> {
+    pixels: &'a [u8],
+    w: usize,
+    org: (i32, i32),
+    eff: f32,
+    blend: BlendMode,
+    mask: Option<&'a [u8]>,
+    /// Full-canvas RGBA of the clip base; its alpha multiplies this source.
+    clip: Option<&'a [u8]>,
+}
+
+/// A step in the bottom -> top draw order: a plain layer, or a group marker
+/// with its member run (`members` are indices below `marker`).
+enum Draw {
+    Layer(usize),
+    Group {
+        marker: usize,
+        members: std::ops::Range<usize>,
+    },
+}
+
+/// Blend `src` over `dst`, where `dst` holds the canvas rect `c` row-major.
+/// Mask lookups use canvas coordinates (`doc_w` wide).
+fn blend_rect(dst: &mut [u8], c: &IRect, doc_w: usize, src: &Src) {
+    let sw = src.w.max(1);
+    let sh = src.pixels.len() / 4 / sw;
+    let eff_u = (src.eff * 255.0).round() as u32;
+    let normal = src.blend == BlendMode::Normal;
+    let cw = c.w as usize;
+    for ry in 0..c.h as usize {
+        let y = c.y + ry as i32;
+        let sy = y - src.org.1;
+        if sy < 0 || sy as usize >= sh {
+            continue;
         }
-    } else {
-        for (d, s) in dst.chunks_exact_mut(4).zip(layer.pixels.chunks_exact(4)) {
-            over_blend(d, s, layer.blend, eff);
+        for rx in 0..cw {
+            let x = c.x + rx as i32;
+            let sx = x - src.org.0;
+            if sx < 0 || sx as usize >= sw {
+                continue;
+            }
+            let mut m = match src.mask {
+                Some(mk) => mk[y as usize * doc_w + x as usize] as u32,
+                None => 255,
+            };
+            if let Some(cp) = src.clip {
+                let a = cp[(y as usize * doc_w + x as usize) * 4 + 3] as u32;
+                m = (m * a + 127) / 255;
+            }
+            if m == 0 {
+                continue;
+            }
+            let si = (sy as usize * sw + sx as usize) * 4;
+            let di = (ry * cw + rx) * 4;
+            let s = &src.pixels[si..si + 4];
+            let d = &mut dst[di..di + 4];
+            if normal {
+                over_normal(d, s, (eff_u * m + 127) / 255);
+            } else {
+                over_blend(d, s, src.blend, src.eff * (m as f32 / 255.0));
+            }
         }
     }
 }
@@ -1007,6 +1395,60 @@ mod tests {
         assert!(comp[2] > 100 && comp[0] > 100);
     }
 
+    #[test]
+    fn clip_to_below_uses_base_alpha() {
+        let mut d = Document::new(2, 1).unwrap();
+        d.put_rect(0, &IRect::new(0, 0, 2, 1), &[255, 0, 0, 255, 0, 0, 0, 0])
+            .unwrap();
+        let id = d.add_layer(None);
+        let idx = d.find_layer(id).unwrap();
+        d.put_rect(idx, &IRect::new(0, 0, 2, 1), &[0, 255, 0, 255, 0, 255, 0, 255])
+            .unwrap();
+        assert!(d.set_clip_to_below(0, true).is_err());
+        assert!(d.can_clip_to_below(idx));
+        d.set_clip_to_below(idx, true).unwrap();
+        let comp = d.composite();
+        assert_eq!(&comp[0..4], &[0, 255, 0, 255]);
+        assert_eq!(comp[7], 0, "clipped layer must vanish where the base is empty");
+        d.set_clip_to_below(idx, false).unwrap();
+        assert_eq!(d.composite()[7], 255);
+    }
+
+    #[test]
+    fn clipped_layer_stays_correct_in_cache() {
+        let mut d = Document::new(4, 1).unwrap();
+        d.put_rect(0, &IRect::new(0, 0, 4, 1), &[255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        d.add_layer(None);
+        let top = d.active;
+        d.fill_active_layer([0, 255, 0, 255]);
+        let mut cache = BelowCache::default();
+        d.set_clip_to_below(top, true).unwrap();
+        assert_eq!(d.composite_cached(&mut cache), d.composite_fast());
+        assert_eq!(d.composite_cached(&mut cache)[15], 0, "right side has no base, stays hidden");
+        // Paint the base (below the active top layer): clip result must refresh.
+        d.active = top;
+        d.put_rect(0, &IRect::new(2, 0, 2, 1), &[0, 0, 255, 255, 0, 0, 255, 255])
+            .unwrap();
+        let c = d.composite_cached(&mut cache);
+        assert_eq!(c, d.composite_fast());
+        assert_eq!(&c[8..12], &[0, 255, 0, 255], "green now shows where the base was painted");
+        // Turning the clip off must refresh the cached below result too.
+        d.set_clip_to_below(top, false).unwrap();
+        let c = d.composite_cached(&mut cache);
+        assert_eq!(c, d.composite_fast());
+        assert_eq!(c[15], 255);
+    }
+
+    #[test]
+    fn clipped_layer_without_base_is_hidden() {
+        let mut d = Document::new(2, 1).unwrap();
+        d.fill_active_layer([255, 0, 0, 255]);
+        d.layers[0].clip_to_below = true;
+        assert!(d.clip_base(0).is_none());
+        assert_eq!(d.composite()[3], 0, "no valid base means the layer draws nothing");
+    }
+
     fn mixed_doc() -> Document {
         let mut d = Document::new(16, 12).unwrap();
         d.fill_active_layer([255, 0, 0, 255]);
@@ -1098,5 +1540,102 @@ mod tests {
         assert_eq!(&comp[0..4], &[9, 9, 9, 255]);
         assert!(d.crop(&IRect::new(100, 100, 4, 4)).is_err());
         assert!(d.crop(&IRect::new(0, 0, 0, 5)).is_err());
+    }
+
+    /// Red base, blue member in a group whose marker is at 50% opacity.
+    fn grouped_doc() -> Document {
+        let mut d = Document::new(2, 2).unwrap();
+        d.fill_active_layer([255, 0, 0, 255]);
+        d.add_layer(None);
+        d.fill_active_layer([0, 0, 255, 255]);
+        d.new_group(1).unwrap();
+        d
+    }
+
+    #[test]
+    fn group_opacity_applies_to_members() {
+        let mut d = grouped_doc();
+        assert!(d.layers[2].is_group);
+        assert_eq!(d.layers[1].parent, Some(d.layers[2].id));
+        d.layers[2].opacity = 0.5;
+        d.touch_layer(2);
+        let comp = d.composite();
+        assert!((comp[0] as i16 - 128).abs() <= 3, "r {}", comp[0]);
+        assert!((comp[2] as i16 - 127).abs() <= 3, "b {}", comp[2]);
+    }
+
+    #[test]
+    fn mask_zeroes_hidden_pixels() {
+        let mut d = Document::new(2, 2).unwrap();
+        d.fill_active_layer([255, 0, 0, 255]);
+        d.set_mask(0, vec![255, 0, 0, 0]).unwrap();
+        let comp = d.composite();
+        assert_eq!(&comp[0..4], &[255, 0, 0, 255]);
+        assert_eq!(comp[7], 0);
+        assert_eq!(comp[11], 0);
+        d.set_mask_enabled(0, false).unwrap();
+        assert_eq!(d.composite()[7], 255);
+    }
+
+    #[test]
+    fn apply_mask_bakes_alpha() {
+        let mut d = Document::new(2, 2).unwrap();
+        d.fill_active_layer([255, 0, 0, 255]);
+        d.set_mask(0, vec![0, 255, 255, 255]).unwrap();
+        d.apply_mask(0).unwrap();
+        assert!(d.layers[0].mask.is_none());
+        assert_eq!(d.layers[0].pixel(2, 0, 0)[3], 0);
+        assert_eq!(d.layers[0].pixel(2, 1, 0)[3], 255);
+        assert!(d.apply_mask(0).is_err());
+    }
+
+    #[test]
+    fn normalize_clears_orphan_members() {
+        let mut d = Document::new(2, 2).unwrap();
+        d.add_layer(None);
+        d.layers[0].parent = Some(Uuid::new_v4());
+        d.normalize_groups();
+        assert!(d.layers[0].parent.is_none());
+    }
+
+    #[test]
+    fn removing_group_takes_members() {
+        let mut d = grouped_doc();
+        d.add_layer(None);
+        assert_eq!(d.layers.len(), 4);
+        d.remove_layer(2).unwrap();
+        assert_eq!(d.layers.len(), 2);
+        assert!(d.check_invariants().is_ok());
+    }
+
+    #[test]
+    fn move_group_moves_members_with_it() {
+        let mut d = grouped_doc();
+        let base_id = d.layers[0].id;
+        let marker_id = d.layers[2].id;
+        let member_id = d.layers[1].id;
+        d.add_layer(None);
+        d.move_layer(2, 3).unwrap();
+        assert_eq!(d.layers[0].id, base_id);
+        assert!(d.layers[1].parent.is_none());
+        assert_eq!(d.layers[2].id, member_id);
+        assert_eq!(d.layers[3].id, marker_id);
+        assert_eq!(d.layers[2].parent, Some(marker_id));
+        assert!(d.check_invariants().is_ok());
+    }
+
+    #[test]
+    fn merge_down_refuses_groups() {
+        let mut d = grouped_doc();
+        assert!(d.merge_down(2).is_err());
+        assert_eq!(d.layers.len(), 3);
+    }
+
+    #[test]
+    fn ungroup_keeps_members() {
+        let mut d = grouped_doc();
+        d.ungroup(2).unwrap();
+        assert_eq!(d.layers.len(), 2);
+        assert!(d.layers.iter().all(|l| !l.is_group && l.parent.is_none()));
     }
 }

@@ -4,13 +4,25 @@ use std::path::PathBuf;
 
 use crate::common::ForgeResult;
 
-pub fn app_dirs() -> Option<directories::ProjectDirs> {
-    directories::ProjectDirs::from("com", "CanvasForge", "CanvasForge")
+/// Per-user roaming root: `%APPDATA%\CanvasForge\CanvasForge`. The folder name
+/// is deliberately still "CanvasForge": it already holds imported presets,
+/// settings and recovery data. Renaming it with the product would look like a
+/// fresh install and silently drop the user's brushes.
+fn app_root() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("CanvasForge").join("CanvasForge"))
+}
+
+fn data_dir() -> Option<PathBuf> {
+    app_root().map(|r| r.join("data"))
+}
+
+fn config_dir() -> Option<PathBuf> {
+    app_root().map(|r| r.join("config"))
 }
 
 pub fn autosave_dir() -> PathBuf {
-    if let Some(d) = app_dirs() {
-        d.data_dir().join("autosave")
+    if let Some(d) = data_dir() {
+        d.join("autosave")
     } else {
         std::env::temp_dir().join("canvasforge-autosave")
     }
@@ -19,30 +31,59 @@ pub fn autosave_dir() -> PathBuf {
 /// Directory where imported brush-tip source files are kept (original bytes,
 // loaded on startup). Cap enforced by the caller.
 pub fn tips_dir() -> PathBuf {
-    if let Some(d) = app_dirs() {
-        d.data_dir().join("brush_tips")
+    if let Some(d) = data_dir() {
+        d.join("brush_tips")
     } else {
         std::env::temp_dir().join("canvasforge-tips")
     }
 }
 
+/// Autosave snapshot. Falls back to a `recovery.cfp` left by an older build
+/// so a crash snapshot from before the rename is still offered.
 pub fn recovery_file() -> PathBuf {
-    autosave_dir().join("recovery.cfp")
+    let current = autosave_dir().join("recovery.doodl");
+    let legacy = autosave_dir().join("recovery.cfp");
+    if !current.exists() && legacy.exists() {
+        legacy
+    } else {
+        current
+    }
 }
 
 pub fn recent_file() -> PathBuf {
-    if let Some(d) = app_dirs() {
-        d.config_dir().join("recent.json")
+    if let Some(d) = config_dir() {
+        d.join("recent.json")
     } else {
         std::env::temp_dir().join("canvasforge-recent.json")
     }
 }
 
+/// Imported brush presets (with their source pack), persisted so
+/// downloaded brushes survive restarts.
+pub fn presets_file() -> PathBuf {
+    if let Some(d) = config_dir() {
+        d.join("presets.json")
+    } else {
+        std::env::temp_dir().join("canvasforge-presets.json")
+    }
+}
+
+/// App settings (theme, checkerboard, renderer, preferred GPU).
+pub fn settings_file() -> PathBuf {
+    if let Some(d) = config_dir() {
+        d.join("settings.json")
+    } else {
+        std::env::temp_dir().join("canvasforge-settings.json")
+    }
+}
+
 pub fn ensure_dirs() {
     let _ = std::fs::create_dir_all(autosave_dir());
-    if let Some(d) = app_dirs() {
-        let _ = std::fs::create_dir_all(d.config_dir());
-        let _ = std::fs::create_dir_all(d.data_dir());
+    if let Some(d) = config_dir() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Some(d) = data_dir() {
+        let _ = std::fs::create_dir_all(d);
     }
 }
 
@@ -73,9 +114,9 @@ pub fn atomic_replace(tmp: &std::path::Path, dest: &std::path::Path) -> ForgeRes
 
 pub fn pick_open_image() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Open image or CanvasForge project")
-        .add_filter("All supported", &["cfp", "png", "jpg", "jpeg", "webp"])
-        .add_filter("CanvasForge", &["cfp"])
+        .set_title("Open image or Doodl project")
+        .add_filter("All supported", &["doodl", "cfp", "png", "jpg", "jpeg", "webp"])
+        .add_filter("Doodl project", &["doodl", "cfp"])
         .add_filter("PNG", &["png"])
         .add_filter("JPEG", &["jpg", "jpeg"])
         .pick_file()
@@ -83,8 +124,8 @@ pub fn pick_open_image() -> Option<PathBuf> {
 
 pub fn pick_save_project() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Save CanvasForge project")
-        .add_filter("CanvasForge", &["cfp"])
+        .set_title("Save Doodl project")
+        .add_filter("Doodl project", &["doodl"])
         .save_file()
 }
 
@@ -112,22 +153,29 @@ pub fn pick_brush_tip() -> Option<PathBuf> {
         .pick_file()
 }
 
-/// Pick a shareable brush bundle (`.cfbrush`) or Krita preset (`.kpp`).
-/// Proprietary formats (.abr/.brushset/.sut/.tos) are intentionally NOT
-/// listed — see formats::unsupported_brush_error for why + workarounds.
+/// Pick a brush file: `.dbrush` bundle (legacy `.cfbrush` too), Krita `.kpp`,
+/// Photoshop `.abr` pack, or Procreate `.brush`/`.brushset`.
+/// Legacy Clip Studio `.sut`/`.tos` are proprietary binaries
+/// with no open reader - see formats::unsupported_brush_error.
 pub fn pick_brush_bundle() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Import brush (.cfbrush bundle or Krita .kpp)")
-        .add_filter("Supported brushes", &["cfbrush", "kpp"])
-        .add_filter("CanvasForge bundle", &["cfbrush"])
+        .set_title("Import brush (dbrush / kpp / abr / Procreate)")
+        .add_filter(
+            "Supported brushes",
+            &["dbrush", "cfbrush", "kpp", "abr", "brush", "brushset", "sut"],
+        )
+        .add_filter("Doodl brush", &["dbrush", "cfbrush"])
         .add_filter("Krita preset", &["kpp"])
+        .add_filter("Photoshop pack", &["abr"])
+        .add_filter("Procreate", &["brush", "brushset"])
+        .add_filter("Clip Studio", &["sut"])
         .pick_file()
 }
 
 pub fn pick_save_brush_bundle() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Export brush as .cfbrush bundle")
-        .add_filter("CanvasForge bundle", &["cfbrush"])
+        .set_title("Export brush as .dbrush bundle")
+        .add_filter("Doodl brush", &["dbrush"])
         .save_file()
 }
 
