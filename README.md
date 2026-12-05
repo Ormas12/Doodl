@@ -45,24 +45,24 @@ Single binary crate (`canvasforge`), immediate-mode UI via `eframe`/`egui` 0.36 
   Tips that come with a bundle or pack are removed inside their pack; free PNG tip sets from the web work.
 - Brush bundles: save/load shareable `.dbrush` files (full settings + the real
   brush tip, so export -> import restores the brush exactly). Legacy `.cfbrush` bundles still import. Import
-  Krita `.kpp` presets with a printed mapping report (size/opacity/spacing/hardness
-  + referenced tip; Krita-only dynamics are counted, never silently mis-mapped).
-- Photoshop `.abr` packs (v1/2/6/7/9/10) and Procreate `.brush`/`.brushset`
+  Import `.kpp` presets with a printed mapping report (size/opacity/spacing/hardness
+  + referenced tip; dynamics the engine can't express are counted, never silently mis-mapped).
+- `.abr` packs (v1/2/6/7/9/10) and `.brush`/`.brushset` files
   import directly (pure-Rust `brushkit` reader): sampled tip bitmaps become
   brush tips. Procedural ABR presets (no bitmap, e.g. soft round or ellipse
   brushes) are synthesized as a soft disc or ellipse from their diameter,
   hardness, roundness and angle, capped at 500 px. ABR descriptor dynamics (diameter, spacing, size/opacity
   pressure gates, scatter/noise, wet edges, color dynamics hue/saturation/
-  brightness variation) map onto our engine — anything Photoshop-only
-  (dual brush, airbrush flow; Procreate bplist settings) is reported as not
+  brightness variation) map onto our engine — anything without an engine
+  equivalent (dual brush, airbrush flow; `.brush` bplist settings) is reported as not
   transferred, never silently mis-mapped.
   Up to 32 brushes per file; extras join the preset list automatically.
-- Clip Studio Paint `.sut` sub-tools import too: `.sut` is a SQLite database
+- `.sut` sub-tools import too: `.sut` is a SQLite database
   (`rusqlite`, bundled) — the brush name comes from the Node table, the tip
   from the MaterialFile table's tar-embedded PNG, and size/spacing/opacity
   are discovered leniently from the Variant table (column sets differ between
-  Clip Studio versions). Effector blobs with the pressure flag map to the
-  pressure toggles; CSP-only dynamics (dual brush, texture, mixer) are
+  versions). Effector blobs with the pressure flag map to the
+  pressure toggles; dynamics the engine lacks (dual brush, texture, mixer) are
   reported as not transferred. Legacy `.tos` tool sets have no open reader —
   rejected with a PNG workaround.
 - Brush controls: size (0.5–500 px, `[` / `]` steps of 4), opacity, hardness, spacing,
@@ -82,12 +82,12 @@ Single binary crate (`canvasforge`), immediate-mode UI via `eframe`/`egui` 0.36 
   hand's direction) shrinks and fades to nothing, so tapered ends blend into the stroke
   rather than being cut off. A stationary stroke gets no tail.
 - Per-dab **Hue / Sat / Val jitter** sliders add color variation to every dab
-  (the engine side of Photoshop's color dynamics; ABR imports map onto them).
+  (the engine side of ABR colour dynamics; ABR imports map onto them).
 - Brush library (start screen or left panel → Library…): every built-in and imported
   brush in one scrolling list with a large stroke preview, a one-line summary of its
   dynamics, and Use / Remove. Install packs straight from that window.
-- FG/BG colors with swap (`X`): quick swatches bottom-left plus a full editor with
-  Square / Triangle picker models, HEX, RGB, and alpha. The hue wheel is always
+- FG/BG colors with swap (`X`): FG/BG chips bottom-left plus a full editor with
+  Square / Triangle picker models, R/G/B/A sliders, and HEX at the bottom. The hue wheel is always
   shown as a ring around the picker — it has no mode of its own to hide — and the
   editor keeps its own hue/saturation/value state, so the ring and square stay
   live even at pure white or black.
@@ -99,7 +99,7 @@ Single binary crate (`canvasforge`), immediate-mode UI via `eframe`/`egui` 0.36 
 
 **Layers**
 
-- Photoshop-style rows: checked thumbnail, bold name, italic kind (or the blend +
+- Layer rows: checked thumbnail, bold name, italic kind (or the blend +
   opacity once they differ from Normal/100%), visibility eye on the right, and a
   full-row selection highlight.
 - Layers get their own dock at the bottom of the right sidebar: the rows fill it
@@ -137,8 +137,6 @@ Single binary crate (`canvasforge`), immediate-mode UI via `eframe`/`egui` 0.36 
   scale, Fit/Center and X/Y. It is display-only (never saved, exported, or composited).
   Tick "Move mode" to drag it on the canvas. "Lock position and size" stops moves and
   scaling. View → Reference image panel toggles it.
-- **Swatches:** the colour panel shows a row of starter swatches followed by your most
-  recent colours (up to 12, each shown once and never repeating a starter swatch). Click one to set the foreground colour; hover shows its hex.
 
 **History**
 
@@ -166,6 +164,26 @@ Single binary crate (`canvasforge`), immediate-mode UI via `eframe`/`egui` 0.36 
 - Save / Save As native `.doodl`; Export PNG (alpha preserved) / JPEG (quality 90,
   flattened over white unless a background is set).
 - Recent-files list (10), recovery snapshot, unsaved-changes prompt on exit.
+
+## Tools, layers and export added after v0.1.0
+
+- **Gradient (`D`)**: linear or radial gradient with any number of colour stops. Click the gradient preview in the options bar to open the editor: drag stops along the bar, click the track to add one, set each stop's opacity, colour and location, delete stops, reverse, or pick a preset. Clipped to any selection.
+- **Magic wand (`W`)**: selects by colour similarity on the active layer.
+- **Smudge (`F`) and Liquify (`Q`)**: pixel-stroke tools. Liquify modes are Push, Twirl CW/CCW,
+  Bloat and Pucker.
+- **Text (`T`)**: places a text block, rasterized onto its own new layer ("Text: …") as one undo
+  step. Once committed it is plain pixels, not editable text.
+- **Filters** (Edit → Filters): blur, sharpen, noise, hue/saturation, brightness/contrast, levels,
+  invert and desaturate, as presets.
+- **Adjustment layers** (Layer menu → Add adjustment layer): non-destructive. The filter applies to
+  everything beneath it, and opacity and mask work on it. Edit adjustment reopens its settings.
+  Only colour adjustments (brightness/contrast, hue/saturation, levels, invert, desaturate) can be
+  adjustment layers. Blur, sharpen and noise stay one-off filters.
+- **Alpha lock**: per-layer lock in the Layer menu. Painting and filters then change only existing
+  pixels.
+- **Export dialog**: PNG at a chosen scale, or JPEG with a quality slider. Saves and exports run
+  on a background thread, so the UI stays responsive.
+- **History panel**: shows the step count and memory use. Right-click a step to name a checkpoint.
 
 ## Build / run / test (Windows 10/11)
 
@@ -209,6 +227,7 @@ deferred to a later iteration (see `docs/ROADMAP.md`). The licence texts are com
 | `Enter` | Close polygon / smooth selection / apply transform or crop |
 | `Del` / `Ctrl+C/X/V` | Delete / copy / cut / paste selection |
 | `G` / `I` / `H` | Fill / Picker / Hand |
+| `D` / `W` / `F` / `Q` / `T` | Gradient / Magic wand / Smudge / Liquify / Text |
 | `[` / `]` | Brush size down / up |
 | `X` | Swap FG / BG |
 | `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`) | Undo / redo |
@@ -219,6 +238,8 @@ deferred to a later iteration (see `docs/ROADMAP.md`). The licence texts are com
 | Wheel | Zoom toward cursor |
 
 Full reference: `docs/SHORTCUTS.md` (matches `src/app.rs` `handle_shortcuts` + menus).
+Every action above can be rebound in **Help → Keyboard shortcuts**. Shortcut matching is exact on
+modifiers, so `Shift+B` no longer triggers Brush. Escape, Delete, Enter, Backspace and Tab stay fixed.
 
 ## File formats
 
@@ -271,6 +292,10 @@ into place atomically (`platform::atomic_replace`).
 - **No canvas rotation** (flips only) and no resize/crop of an existing document (size is set at New).
 - **Pressure only when the backend reports it** — `egui_pressure()` currently returns `None`,
   so pressure reads 1.0 on mouse/unsupported tablets; the UI says so honestly.
-- All work happens on the **UI thread** (saves block briefly; background workers deferred).
-- JPEG export quality fixed at 90.
+- All work happens on the **UI thread** except save and export writes, which run on a background
+  thread. Save As and saving a new file still show the file dialog on the UI thread. A save clones
+  the document, so peak memory roughly doubles while it runs.
+- Liquify allocates two `f32` buffers the size of the canvas per stroke (about 128 MB at 4000×4000).
+- The Text tool has one font (the bundled UI font). Text is rasterized on commit; it cannot be
+  edited after that.
 - `.doodl` v1 only; unknown versions are rejected, not migrated.

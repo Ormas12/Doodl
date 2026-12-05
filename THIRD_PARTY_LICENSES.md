@@ -6,8 +6,8 @@ Generated from `cargo tree --locked --target x86_64-pc-windows-msvc -e normal,bu
 
 ## Notable components
 
-- **brushkit, brushkit-abr, brushkit-preview** 0.7.3, MIT. Copyright (c) 2026 Paweł Woźniak. Source: https://github.com/pmwoz/brushkit. Used to decode ABR brush tips and Procreate brush previews. The published crate does not include a licence file, so the MIT text below is taken from the upstream repository.
-- **Wintab pressure API** (`src/platform_win.rs`). Doodl loads the system `wintab32.dll` at runtime and does not link any SDK. The constants and structure layouts follow the public Wintab header (`wintab.h`, LCS/Telegraphics). That header's notice reads: "The text and information contained in this file may be freely used, copied, or distributed without compensation or licensing restrictions."
+- **brushkit, brushkit-abr, brushkit-preview** 0.7.3, MIT. Copyright (c) 2026 Paweł Woźniak. Source: https://github.com/pmwoz/brushkit. Used to decode ABR brush tips and `.brush`/`.brushset` previews. The published crate does not include a licence file, so the MIT text below is taken from the upstream repository.
+- **Wintab pressure API** (`src/platform_win.rs`). Doodl loads the system `wintab32.dll` at runtime and does not link any SDK. The constants and structure layouts follow the public Wintab header (`WINTAB.H`). That header's notice reads: "The text and information contained in this file may be freely used, copied, or distributed without compensation or licensing restrictions. This file is Copyright (c) Wacom Company, Ltd. 2010 All Rights Reserved with portions copyright 1991-1998 by LCS/Telegraphics."
 - **self_cell** 1.3.0 (Apache-2.0 OR GPL-2.0-only). Doodl uses it under the Apache-2.0 option.
 - **Fonts** (see Font licence texts below). Inter (SIL OFL 1.1, via brushkit-preview), and the egui default fonts: Ubuntu (Ubuntu Font Licence 1.0), Hack (MIT), emoji-icon-font (MIT), and Bitstream Vera.
 
@@ -113,6 +113,7 @@ Generated from `cargo tree --locked --target x86_64-pc-windows-msvc -e normal,bu
 | float-cmp | 0.9.0 | MIT | Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd | https://github.com/mikedilger/float-cmp |
 | foldhash | 0.2.0 | Zlib | Copyright (c) 2024 Orson Peters | https://github.com/orlp/foldhash |
 | font-types | 0.12.6 | MIT OR Apache-2.0 | Copyright 2019 Fontations Developers; Copyright (c) 2019 Fontations Developers | https://github.com/googlefonts/fontations |
+| fontdue | 0.9.5 | MIT OR Apache-2.0 OR Zlib | see repository | https://github.com/mooman219/fontdue |
 | generic-array | 0.14.7 | MIT | Copyright (c) 2015 Bartłomiej Kamiński | https://github.com/fizyk20/generic-array.git |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 | Copyright (c) 2018-2024 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers | https://github.com/rust-random/getrandom |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | Copyright (c) 2018-2026 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers | https://github.com/rust-random/getrandom |

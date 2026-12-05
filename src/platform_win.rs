@@ -366,8 +366,8 @@ mod imp {
         // ---------------------------------------------------------------
         // wintab.h constants. These were previously guessed and the guess
         // was wrong (the pressure axis is 15, not 3), so they are now
-        // transcribed verbatim from the header shipped with the Wintab SDK
-        // (Wintab SDK, LCS/Telegraphics).
+        // transcribed from the header distributed with the Wintab SDK
+        // (Wacom Company, Ltd.; portions LCS/Telegraphics).
         // ---------------------------------------------------------------
 
         /// Packet tag bits (`PK_*`), in increasing bit-value order.
@@ -1032,4 +1032,19 @@ mod imp {
     }
 
     pub fn install(_frame: &eframe::Frame) {}
+}
+
+/// Follow the Windows accessibility preference, including changes while running.
+pub fn system_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+        let mut enabled: i32 = 1;
+        // SAFETY: SPI writes one BOOL to a valid aligned pointer.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
+            (&mut enabled as *mut i32).cast(), 0) };
+        ok != 0 && enabled == 0
+    }
+    #[cfg(not(windows))]
+    { false }
 }

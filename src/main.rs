@@ -4,13 +4,21 @@ mod procreate;
 mod common;
 mod discord;
 mod document;
+mod filters;
 mod formats;
 mod history;
 mod input;
+mod keymap;
+mod liquify;
+mod magic_wand;
+mod text;
+#[allow(dead_code)] // `.gpl` palette support, kept for a future palette UI
+mod palette_io;
 mod perspective;
 mod platform;
 mod platform_win;
 mod selection;
+mod smudge;
 
 use app::DoodlApp;
 

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::common::{validate_dimensions, ForgeError, ForgeResult, IRect};
+use crate::filters::{self, FilterKind};
 
 /// Professional blend modes implemented correctly in sRGB straight-alpha space.
 ///
@@ -129,6 +130,13 @@ pub struct Layer {
     /// directly beneath it is opaque (see [`Document::clip_base`]).
     #[serde(default)]
     pub clip_to_below: bool,
+    /// Alpha lock: strokes may recolour existing pixels but never change their alpha.
+    #[serde(default)]
+    pub alpha_lock: bool,
+    /// Non-destructive adjustment applied to everything beneath this layer.
+    /// Adjustment layers keep a transparent buffer and never paint.
+    #[serde(default)]
+    pub adjust: Option<FilterKind>,
 }
 
 pub(crate) fn default_true() -> bool {
@@ -156,6 +164,8 @@ impl Layer {
             mask: None,
             mask_enabled: true,
             clip_to_below: false,
+            alpha_lock: false,
+            adjust: None,
         })
     }
 
@@ -381,6 +391,64 @@ impl Document {
         id
     }
 
+    /// Adds a non-destructive adjustment layer above the active layer. It never
+    /// joins a group (it sits above the group's marker) and is never painted on.
+    pub fn add_adjustment_layer(&mut self, kind: FilterKind, name: Option<String>) -> ForgeResult<Uuid> {
+        if !filters::is_pointwise(kind) {
+            return Err(ForgeError::History(
+                "Only colour adjustments can be layers".to_string(),
+            ));
+        }
+        let mut at = (self.active + 1).min(self.layers.len());
+        if let Some(active) = self.layers.get(self.active) {
+            let marker = if active.is_group {
+                Some(self.active)
+            } else {
+                active.parent.and_then(|p| {
+                    self.layers[self.active + 1..]
+                        .iter()
+                        .position(|m| m.is_group && m.id == p)
+                        .map(|k| self.active + 1 + k)
+                })
+            };
+            if let Some(m) = marker {
+                at = m + 1;
+            }
+        }
+        if self.layers.get(at).is_some_and(|l| l.clip_to_below) {
+            return Err(ForgeError::History(
+                "Turn off clipping on the layer above first".to_string(),
+            ));
+        }
+        let n = self.layers.len() + 1;
+        let name = name.unwrap_or_else(|| format!("Adjustment {n}"));
+        let mut layer = Layer::transparent(self.width, self.height, name)?;
+        layer.adjust = Some(kind);
+        let id = layer.id;
+        self.layers.insert(at, layer);
+        self.active = at;
+        self.normalize_groups();
+        self.bump_structure();
+        Ok(id)
+    }
+
+    /// Changes the settings of an existing adjustment layer (undoable as structure).
+    pub fn set_adjustment(&mut self, index: usize, kind: FilterKind) -> ForgeResult<()> {
+        if !filters::is_pointwise(kind) {
+            return Err(ForgeError::History(
+                "Only colour adjustments can be layers".to_string(),
+            ));
+        }
+        let layer = self
+            .layers
+            .get_mut(index)
+            .filter(|l| l.adjust.is_some())
+            .ok_or_else(|| ForgeError::History("Not an adjustment layer".to_string()))?;
+        layer.adjust = Some(kind);
+        self.bump_structure();
+        Ok(())
+    }
+
     /// Removes the layer at `index`. Removing a group marker removes its
     /// members too. Returns the layer that was at `index`.
     pub fn remove_layer(&mut self, index: usize) -> ForgeResult<Layer> {
@@ -488,6 +556,11 @@ impl Document {
                 "Groups can't be merged; ungroup first".to_string(),
             ));
         }
+        if self.layers[index].adjust.is_some() || self.layers[index - 1].adjust.is_some() {
+            return Err(ForgeError::History(
+                "Adjustment layers can't be merged; delete or hide them instead".to_string(),
+            ));
+        }
         let top = self.layers[index].clone();
         if top.visible && top.opacity > 0.0 {
             let w = self.width as usize;
@@ -520,7 +593,7 @@ impl Document {
             if l.is_group {
                 l.parent = None;
                 expect = Some(l.id);
-            } else if l.parent.is_some() && l.parent == expect {
+            } else if l.adjust.is_none() && l.parent.is_some() && l.parent == expect {
                 // Valid member: the run continues below it.
             } else {
                 l.parent = None;
@@ -874,7 +947,7 @@ impl Document {
     fn layer_src(&self, i: usize) -> Option<Src<'_>> {
         let l = &self.layers[i];
         let eff = l.opacity.clamp(0.0, 1.0);
-        if !l.visible || eff <= 0.0 {
+        if !l.visible || eff <= 0.0 || l.adjust.is_some() {
             return None;
         }
         let clip = match (l.clip_to_below, self.clip_base(i)) {
@@ -909,11 +982,11 @@ impl Document {
 
     fn clip_target(&self, i: usize) -> Option<usize> {
         let l = self.layers.get(i)?;
-        if l.is_group || i == 0 {
+        if l.is_group || l.adjust.is_some() || i == 0 {
             return None;
         }
         let b = &self.layers[i - 1];
-        if b.is_group || b.parent != l.parent {
+        if b.is_group || b.adjust.is_some() || b.parent != l.parent {
             return None;
         }
         Some(i - 1)
@@ -934,6 +1007,17 @@ impl Document {
         Ok(())
     }
 
+    /// Turns alpha lock on or off for a layer (undoable as structure).
+    pub fn set_alpha_lock(&mut self, index: usize, lock: bool) -> ForgeResult<()> {
+        let layer = self
+            .layers
+            .get_mut(index)
+            .ok_or_else(|| ForgeError::History("Layer index out of range".to_string()))?;
+        layer.alpha_lock = lock;
+        self.bump_structure();
+        Ok(())
+    }
+
     /// Splits the stack (bottom -> top) into draw steps. A group marker and
     /// its contiguous members become one step so the group can be blended as
     /// a unit. Orphaned members are drawn as plain layers.
@@ -943,10 +1027,14 @@ impl Document {
         let mut i = 0;
         while i < n {
             let l = &self.layers[i];
-            if !l.is_group {
+            if !l.is_group && l.adjust.is_none() {
                 if let Some(p) = l.parent {
                     let mut j = i;
-                    while j < n && !self.layers[j].is_group && self.layers[j].parent == Some(p) {
+                    while j < n
+                        && !self.layers[j].is_group
+                        && self.layers[j].adjust.is_none()
+                        && self.layers[j].parent == Some(p)
+                    {
                         j += 1;
                     }
                     if j < n && self.layers[j].is_group && self.layers[j].id == p {
@@ -973,7 +1061,9 @@ impl Document {
         for item in self.draw_plan() {
             match item {
                 Draw::Layer(i) => {
-                    if let Some(src) = self.layer_src(i) {
+                    if self.layers[i].adjust.is_some() {
+                        self.apply_adjust_rect(&mut out, c, i);
+                    } else if let Some(src) = self.layer_src(i) {
                         blend_rect(&mut out, c, doc_w, &src);
                     }
                 }
@@ -1006,9 +1096,46 @@ impl Document {
 
     /// Blend plain layer `i` over a full-canvas buffer.
     fn blend_layer_full(&self, dst: &mut [u8], i: usize) {
-        if let Some(src) = self.layer_src(i) {
-            let full = IRect::new(0, 0, self.width, self.height);
+        let full = IRect::new(0, 0, self.width, self.height);
+        if self.layers[i].adjust.is_some() {
+            self.apply_adjust_rect(dst, &full, i);
+        } else if let Some(src) = self.layer_src(i) {
             blend_rect(dst, &full, self.width as usize, &src);
+        }
+    }
+
+    /// Applies adjustment layer `i` to `out`, which holds canvas rect `c`.
+    /// The filter runs on a copy and is mixed back by layer opacity times the
+    /// layer mask. Alpha is never changed.
+    fn apply_adjust_rect(&self, out: &mut [u8], c: &IRect, i: usize) {
+        let l = &self.layers[i];
+        let Some(kind) = l.adjust else { return };
+        let eff = l.opacity.clamp(0.0, 1.0);
+        if !l.visible || eff <= 0.0 {
+            return;
+        }
+        let (w, h) = (c.w as usize, c.h as usize);
+        let mut tile = out.to_vec();
+        filters::apply(kind, &mut tile, w, h);
+        let doc_w = self.width as usize;
+        let mask = l.active_mask();
+        for ry in 0..h {
+            for rx in 0..w {
+                let mut t = eff;
+                if let Some(m) = mask {
+                    let mi = (c.y as usize + ry) * doc_w + (c.x as usize + rx);
+                    t *= m[mi] as f32 / 255.0;
+                }
+                if t <= 0.0 {
+                    continue;
+                }
+                let o = (ry * w + rx) * 4;
+                for k in 0..3 {
+                    let a = out[o + k] as f32;
+                    let b = tile[o + k] as f32;
+                    out[o + k] = (a + (b - a) * t).round().clamp(0.0, 255.0) as u8;
+                }
+            }
         }
     }
 
@@ -1562,6 +1689,73 @@ mod tests {
         let comp = d.composite();
         assert!((comp[0] as i16 - 128).abs() <= 3, "r {}", comp[0]);
         assert!((comp[2] as i16 - 127).abs() <= 3, "b {}", comp[2]);
+    }
+
+    #[test]
+    fn invert_adjustment_flips_layer_below() {
+        let mut d = Document::new(2, 2).unwrap();
+        d.fill_active_layer([255, 0, 0, 255]);
+        d.add_adjustment_layer(FilterKind::Invert, None).unwrap();
+        assert_eq!(d.active, 1);
+        assert!(d.layers[1].pixels.iter().all(|&v| v == 0), "adjust layer holds no pixels");
+        let comp = d.composite();
+        assert_eq!(&comp[0..4], &[0, 255, 255, 255]);
+        assert!(d.check_invariants().is_ok());
+    }
+
+    #[test]
+    fn adjustment_opacity_mixes_with_original() {
+        let mut d = Document::new(2, 2).unwrap();
+        d.fill_active_layer([255, 0, 0, 255]);
+        d.add_adjustment_layer(FilterKind::Invert, None).unwrap();
+        d.layers[1].opacity = 0.5;
+        let comp = d.composite();
+        assert!((comp[0] as i16 - 128).abs() <= 1, "r {}", comp[0]);
+        assert!((comp[1] as i16 - 128).abs() <= 1, "g {}", comp[1]);
+        assert_eq!(comp[3], 255);
+    }
+
+    #[test]
+    fn hidden_adjustment_is_noop() {
+        let mut d = Document::new(2, 2).unwrap();
+        d.fill_active_layer([255, 0, 0, 255]);
+        d.add_adjustment_layer(FilterKind::Invert, None).unwrap();
+        d.layers[1].visible = false;
+        assert_eq!(&d.composite()[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn adjustment_mask_limits_where_it_applies() {
+        let mut d = Document::new(2, 1).unwrap();
+        d.fill_active_layer([255, 0, 0, 255]);
+        d.add_adjustment_layer(FilterKind::Invert, None).unwrap();
+        d.set_mask(1, vec![0, 255]).unwrap();
+        let comp = d.composite();
+        assert_eq!(&comp[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&comp[4..8], &[0, 255, 255, 255]);
+    }
+
+    #[test]
+    fn only_pointwise_filters_become_layers() {
+        let mut d = Document::new(4, 4).unwrap();
+        assert!(d.add_adjustment_layer(FilterKind::GaussianBlur { radius: 2.0 }, None).is_err());
+        assert_eq!(d.layers.len(), 1);
+        assert!(d.set_adjustment(0, FilterKind::Invert).is_err());
+    }
+
+    #[test]
+    fn adjustment_layers_cannot_merge_down() {
+        let mut d = Document::new(4, 4).unwrap();
+        d.add_adjustment_layer(FilterKind::Desaturate, None).unwrap();
+        assert!(d.merge_down(1).is_err());
+        assert_eq!(d.layers.len(), 2);
+    }
+
+    #[test]
+    fn adjustment_kind_round_trips_through_json() {
+        let kind = FilterKind::Levels { black: 10, white: 240, gamma: 1.5 };
+        let s = serde_json::to_string(&kind).unwrap();
+        assert_eq!(serde_json::from_str::<FilterKind>(&s).unwrap(), kind);
     }
 
     #[test]

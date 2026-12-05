@@ -14,8 +14,11 @@ use crate::brush::{
 };
 use crate::common::{rgb_to_hsv, ForgeError, IRect};
 use crate::document::{BelowCache, BlendMode, Document, Layer};
+use crate::filters::FilterKind;
 use crate::history::UndoStack;
+use crate::liquify::{LiquifyMode, LiquifyWarp};
 use crate::perspective;
+use crate::smudge::Smudge;
 use crate::selection::{
     composite_transformed, transformed_selection, xform_aabb, Selection, SelectionShape, Xform,
 };
@@ -210,6 +213,7 @@ pub(crate) enum CheckerStyle {
 pub(crate) struct AppSettings {
     pub(crate) theme: Theme,
     pub(crate) checkerboard: bool,
+    pub(crate) reduce_motion: bool,
     pub(crate) renderer: RendererChoice,
     /// Preferred GPU name ("" = automatic).
     pub(crate) preferred_gpu: String,
@@ -217,6 +221,8 @@ pub(crate) struct AppSettings {
     pub(crate) show_pressure_controls: bool,
     /// Shows what you are editing in Discord (Rich Presence).
     pub(crate) discord_rpc: bool,
+    /// Keyboard shortcut overrides (Edit > Keyboard shortcuts).
+    pub(crate) keymap: crate::keymap::Keymap,
 }
 
 impl Default for AppSettings {
@@ -224,10 +230,12 @@ impl Default for AppSettings {
         Self {
             theme: Theme::Dark,
             checkerboard: true,
+            reduce_motion: false,
             renderer: RendererChoice::Auto,
             preferred_gpu: String::new(),
             show_pressure_controls: false,
             discord_rpc: true,
+            keymap: crate::keymap::Keymap::default(),
         }
     }
 }
@@ -250,6 +258,91 @@ impl ColorMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Png,
+    Jpeg,
+}
+
+/// A save or export writing on a worker thread. The UI keeps running and
+/// `poll_bg_job` applies the outcome once the thread reports back.
+struct BgJob {
+    rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    kind: BgJobKind,
+}
+
+enum BgJobKind {
+    Save { path: PathBuf },
+    Export { path: PathBuf },
+}
+
+/// One-click Edit → Filters entries. Parameters are fixed; a settings dialog
+/// can come later.
+const FILTER_PRESETS: [(&str, crate::filters::FilterKind); 8] = [
+    ("Blur (2 px)", crate::filters::FilterKind::GaussianBlur { radius: 2.0 }),
+    (
+        "Sharpen",
+        crate::filters::FilterKind::Sharpen { amount: 1.0, radius: 1.0 },
+    ),
+    (
+        "Add noise",
+        crate::filters::FilterKind::Noise { amount: 0.15, monochrome: false, seed: 1 },
+    ),
+    (
+        "Saturation +25",
+        crate::filters::FilterKind::HueSaturation { hue: 0.0, saturation: 25.0, lightness: 0.0 },
+    ),
+    (
+        "Brightness +10",
+        crate::filters::FilterKind::BrightnessContrast { brightness: 10.0, contrast: 0.0 },
+    ),
+    (
+        "Contrast +20",
+        crate::filters::FilterKind::BrightnessContrast { brightness: 0.0, contrast: 20.0 },
+    ),
+    ("Desaturate", crate::filters::FilterKind::Desaturate),
+    ("Invert", crate::filters::FilterKind::Invert),
+];
+
+/// An open adjustment-layer editor. `before` is the filter the layer had when
+/// the editor opened: Cancel restores it, and Done commits the difference as
+/// one undo step.
+#[derive(Debug, Clone, Copy)]
+struct AdjustEdit {
+    id: Uuid,
+    before: FilterKind,
+}
+
+/// Sliders for one pointwise adjustment. Ranges match `filters::apply`.
+fn adjust_controls(ui: &mut egui::Ui, kind: &mut FilterKind) {
+    match kind {
+        FilterKind::BrightnessContrast { brightness, contrast } => {
+            ui.add(egui::Slider::new(brightness, -100.0..=100.0).text("Brightness"));
+            ui.add(egui::Slider::new(contrast, -100.0..=100.0).text("Contrast"));
+        }
+        FilterKind::HueSaturation { hue, saturation, lightness } => {
+            ui.add(egui::Slider::new(hue, -180.0..=180.0).text("Hue"));
+            ui.add(egui::Slider::new(saturation, -100.0..=100.0).text("Saturation"));
+            ui.add(egui::Slider::new(lightness, -100.0..=100.0).text("Lightness"));
+        }
+        FilterKind::Levels { black, white, gamma } => {
+            ui.add(egui::Slider::new(black, 0..=254).text("Input black"));
+            ui.add(egui::Slider::new(white, 1..=255).text("Input white"));
+            // Keep the input range non-empty; the filter ignores inverted ranges.
+            if *white <= *black {
+                *white = black.saturating_add(1);
+            }
+            ui.add(egui::Slider::new(gamma, 0.1..=4.0).logarithmic(true).text("Gamma"));
+        }
+        FilterKind::Invert | FilterKind::Desaturate => {
+            ui.label("No settings for this adjustment.");
+        }
+        _ => {
+            ui.label("Not an adjustment filter.");
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Brush,
     Pencil,
@@ -258,6 +351,11 @@ enum Tool {
     Rectangle,
     Ellipse,
     Fill,
+    Gradient,
+    MagicWand,
+    Smudge,
+    Liquify,
+    Text,
     Eyedropper,
     RectSelect,
     Move,
@@ -275,6 +373,11 @@ impl Tool {
             Self::Rectangle => "Rectangle (U)",
             Self::Ellipse => "Ellipse (O)",
             Self::Fill => "Fill (G)",
+            Self::Gradient => "Gradient (D)",
+            Self::MagicWand => "Magic wand (W)",
+            Self::Smudge => "Smudge (F)",
+            Self::Liquify => "Liquify (Q)",
+            Self::Text => "Text (T)",
             Self::Eyedropper => "Picker (I)",
             Self::RectSelect => "Select (M)",
             Self::Move => "Move (V)",
@@ -292,6 +395,11 @@ impl Tool {
             Self::Rectangle => "U",
             Self::Ellipse => "O",
             Self::Fill => "G",
+            Self::Gradient => "D",
+            Self::MagicWand => "W",
+            Self::Smudge => "F",
+            Self::Liquify => "Q",
+            Self::Text => "T",
             Self::Eyedropper => "I",
             Self::RectSelect => "M",
             Self::Move => "V",
@@ -309,6 +417,11 @@ impl Tool {
             Self::Rectangle => egui::include_image!("../assets/icons/rect.svg"),
             Self::Ellipse => egui::include_image!("../assets/icons/ellipse.svg"),
             Self::Fill => egui::include_image!("../assets/icons/fill.svg"),
+            Self::Gradient => egui::include_image!("../assets/icons/gradient.svg"),
+            Self::MagicWand => egui::include_image!("../assets/icons/wand.svg"),
+            Self::Smudge => egui::include_image!("../assets/icons/smudge.svg"),
+            Self::Liquify => egui::include_image!("../assets/icons/liquify.svg"),
+            Self::Text => egui::include_image!("../assets/icons/text.svg"),
             Self::Eyedropper => egui::include_image!("../assets/icons/picker.svg"),
             Self::RectSelect => egui::include_image!("../assets/icons/select.svg"),
             Self::Move => egui::include_image!("../assets/icons/move.svg"),
@@ -317,8 +430,13 @@ impl Tool {
         }
     }
 
+    /// Tools that change layer pixels over a drag without using the brush engine.
+    fn is_pixel_stroke(&self) -> bool {
+        matches!(self, Self::Smudge | Self::Liquify)
+    }
+
     fn is_shape(&self) -> bool {
-        matches!(self, Self::Line | Self::Rectangle | Self::Ellipse)
+        matches!(self, Self::Line | Self::Rectangle | Self::Ellipse | Self::Gradient)
     }
 
     fn brush_tool(&self) -> Option<BrushTool> {
@@ -327,6 +445,94 @@ impl Tool {
             Self::Pencil => Some(BrushTool::Pencil),
             Self::Eraser => Some(BrushTool::Eraser),
             _ => None,
+        }
+    }
+}
+
+fn liquify_mode_label(mode: LiquifyMode) -> &'static str {
+    match mode {
+        LiquifyMode::Push => "Push",
+        LiquifyMode::TwirlCw => "Twirl clockwise",
+        LiquifyMode::TwirlCcw => "Twirl counter-clockwise",
+        LiquifyMode::Bloat => "Bloat",
+        LiquifyMode::Pucker => "Pucker",
+    }
+}
+
+/// Engine state for an open smudge or liquify stroke.
+enum PixelEngine {
+    Smudge { engine: Smudge, strength: f32 },
+    Liquify { warp: LiquifyWarp, mode: LiquifyMode, strength: f32 },
+}
+
+/// Font used for text tool layout. The bundled UI font keeps the preview and the
+/// placed pixels in the same face. Empty when the bundle is missing, which the
+/// text tool reports as an error.
+fn ui_font_bytes() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| {
+        egui::FontDefinitions::default()
+            .font_data
+            .remove("Ubuntu-Light")
+            .map(|f| f.font.to_vec())
+            .unwrap_or_default()
+    })
+}
+
+/// Text being typed with the text tool. It stays editable until it is committed
+/// onto the active layer.
+struct TextDraft {
+    /// Top-left canvas pixel of the text block.
+    anchor: (i32, i32),
+    text: String,
+    size: f32,
+    color: [u8; 3],
+}
+
+/// A smudge or liquify stroke in progress. Pixels change live on the layer;
+/// `before_full` keeps the pre-stroke pixels for undo and for clipping.
+struct PixelStroke {
+    layer_idx: usize,
+    before_full: Vec<u8>,
+    /// Canvas-sized selection coverage, or None when nothing is selected.
+    mask: Option<Vec<u8>>,
+    alpha_lock: bool,
+    /// Union of every rect touched so far, used for the undo diff.
+    dirty: Option<IRect>,
+    last: (f32, f32),
+    radius: f32,
+    engine: PixelEngine,
+}
+
+/// Pixel rect `(x0, y0, x1, y1)` covering a disc, clamped to the canvas.
+fn disc_rect(x: f32, y: f32, r: f32, w: usize, h: usize) -> (usize, usize, usize, usize) {
+    let x0 = ((x - r).floor().max(0.0) as usize).min(w);
+    let y0 = ((y - r).floor().max(0.0) as usize).min(h);
+    let x1 = (((x + r).ceil() + 1.0).max(0.0) as usize).min(w).max(x0);
+    let y1 = (((y + r).ceil() + 1.0).max(0.0) as usize).min(h).max(y0);
+    (x0, y0, x1, y1)
+}
+
+fn rect_to_irect(rc: (usize, usize, usize, usize)) -> IRect {
+    IRect::new(rc.0 as i32, rc.1 as i32, (rc.2 - rc.0) as u32, (rc.3 - rc.1) as u32)
+}
+
+/// Restores pixels outside the selection inside `rc` from `before`.
+fn restore_outside_mask(
+    px: &mut [u8],
+    before: &[u8],
+    w: usize,
+    rc: (usize, usize, usize, usize),
+    mask: Option<&[u8]>,
+) {
+    let Some(mask) = mask else { return };
+    for y in rc.1..rc.3 {
+        for x in rc.0..rc.2 {
+            let i = y * w + x;
+            if mask.get(i).copied().unwrap_or(0) == 0 {
+                let o = i * 4;
+                px[o..o + 4].copy_from_slice(&before[o..o + 4]);
+            }
         }
     }
 }
@@ -364,20 +570,6 @@ const RULER_W: f32 = 26.0;
 const THIRD_PARTY_LICENSES: &str = include_str!("../THIRD_PARTY_LICENSES.md");
 const DOODL_LICENSE_MIT: &str = include_str!("../LICENSE-MIT");
 const DOODL_LICENSE_APACHE: &str = include_str!("../LICENSE-APACHE");
-/// Fixed starter swatches shown before any recent colours.
-const DEFAULT_SWATCHES: [[u8; 3]; 10] = [
-    [0, 0, 0],
-    [64, 64, 64],
-    [128, 128, 128],
-    [192, 192, 192],
-    [255, 255, 255],
-    [255, 0, 0],
-    [255, 255, 0],
-    [0, 255, 0],
-    [0, 128, 255],
-    [128, 0, 255],
-];
-const RECENT_COLORS_MAX: usize = 12;
 
 /// Tab names for the New document presets, in display order.
 const NEW_DOC_GROUPS: [&str; 4] = ["Screens", "Social", "Print", "Art"];
@@ -477,31 +669,6 @@ fn welcome_art_image() -> Option<egui::ColorImage> {
     ))
 }
 
-/// Moves `c` to the front of the recent list. Colours already in the starter
-/// swatches are skipped, and each colour appears at most once.
-fn push_recent_color(recent: &mut Vec<[u8; 3]>, c: [u8; 3]) {
-    if DEFAULT_SWATCHES.contains(&c) || recent.first() == Some(&c) {
-        return;
-    }
-    recent.retain(|x| *x != c);
-    recent.insert(0, c);
-    recent.truncate(RECENT_COLORS_MAX);
-}
-
-/// One colour chip: filled square with a border that shows the active colour.
-fn swatch_button(ui: &mut egui::Ui, rgb: [u8; 3], selected: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-    let stroke = if selected {
-        egui::Stroke::new(2.0, Color32::WHITE)
-    } else {
-        egui::Stroke::new(1.0, Color32::from_gray(90))
-    };
-    painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
-    resp.on_hover_text(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
-}
-
 /// An imported reference picture drawn over the canvas. Display only: it is
 /// not composited into layers, saved, or exported.
 pub struct ReferenceImage {
@@ -590,7 +757,7 @@ fn stamp_stroke(
     clip: Option<&Selection>,
 ) -> Option<IRect> {
     let Some(mpx) = st.mask_px.as_mut() else {
-        return stamp_dabs(
+        let local = stamp_dabs(
             &mut layer.pixels,
             w,
             h,
@@ -600,6 +767,12 @@ fn stamp_stroke(
             &mut st.cover,
             &mut st.bounds,
         );
+        if layer.alpha_lock {
+            if let Some(r) = local.and_then(|r| r.clamp(w, h)) {
+                restore_alpha(&mut layer.pixels, &st.before_full, w, r);
+            }
+        }
+        return local;
     };
     let painted: Vec<Dab> = dabs.iter().map(|d| Dab { eraser: false, ..*d }).collect();
     let local = stamp_dabs(
@@ -621,6 +794,26 @@ fn stamp_stroke(
         }
     }
     local
+}
+
+/// Alpha lock: keeps each pixel's alpha from `before` inside `r`. Fully
+/// transparent pixels are restored whole, so paint cannot appear on them.
+fn restore_alpha(pixels: &mut [u8], before: &[u8], w: u32, r: IRect) {
+    if before.len() != pixels.len() {
+        return;
+    }
+    let w = w as usize;
+    for ry in 0..r.h as usize {
+        let row = (r.y as usize + ry) * w + r.x as usize;
+        for i in row..row + r.w as usize {
+            let p = i * 4;
+            if before[p + 3] == 0 {
+                pixels[p..p + 4].copy_from_slice(&before[p..p + 4]);
+            } else {
+                pixels[p + 3] = before[p + 3];
+            }
+        }
+    }
 }
 
 /// Copies the `r` rect out of a one-byte-per-pixel plane `w` pixels wide.
@@ -958,6 +1151,26 @@ pub struct DoodlApp {
     shape_fill: bool,
     /// Paint-bucket colour tolerance in percent (0 = exact match only).
     fill_tolerance: f32,
+    wand_contiguous: bool,
+    /// Gradient tool's own colours (alpha allowed, so it can fade out).
+    gradient_stops: Vec<(f32, [u8; 4])>,
+    gradient_sel: usize,
+    gradient_picker_open: bool,
+    gradient_tiles: Vec<egui::TextureHandle>,
+    gradient_radial: bool,
+    /// Content height of the colour section, measured last frame.
+    color_content_h: f32,
+    /// Measured height of the brush controls block, so the brush list gets
+    /// exactly the space the controls don't need.
+    brush_controls_h: f32,
+    text_draft: Option<TextDraft>,
+    text_size: f32,
+    /// Smudge strength, percent.
+    smudge_strength: f32,
+    liquify_mode: LiquifyMode,
+    /// Liquify strength, percent.
+    liquify_strength: f32,
+    pixel_stroke: Option<PixelStroke>,
     /// Pointer position the hover outline last turned from, and that turn.
     hover_last: Option<(f32, f32)>,
     hover_angle: f32,
@@ -1011,8 +1224,8 @@ pub struct DoodlApp {
     /// would appear to do nothing. The wheel keeps its own state; external
     /// colour changes call `sync_picker_from_fg`.
     picker_hsv: (f32, f32, f32),
-    /// Most recent distinct colours the user settled on (newest first).
-    recent_colors: Vec<[u8; 3]>,
+    /// Text in the history checkpoint-name box.
+    history_name_draft: String,
     /// Document snapshot for a slider gesture in progress (blend/opacity in
     /// the layer context menu): captured on the first frame the slider is
     /// touched and turned into ONE undo entry when the button comes up.
@@ -1075,7 +1288,13 @@ pub struct DoodlApp {
     show_welcome: bool,
     show_brush_library: bool,
     show_shortcuts: bool,
+    /// Action waiting for the next key press in the shortcuts window.
+    rebinding: Option<crate::keymap::Action>,
     show_about: bool,
+    show_export: bool,
+    export_format: ExportFormat,
+    export_scale_pct: u32,
+    export_jpeg_quality: u8,
     show_licences: bool,
     /// 0 = third-party notices, 1 = Doodl MIT, 2 = Doodl Apache-2.0.
     licences_page: usize,
@@ -1089,11 +1308,18 @@ pub struct DoodlApp {
     welcome_art: Option<egui::TextureHandle>,
     confirm_pending: Option<String>,
     rename_target: Option<usize>,
+    /// Adjustment layer open in the editor window, if any.
+    adjust_edit: Option<AdjustEdit>,
     /// Layer being dragged to a new position in the layers list.
     layer_drag: Option<Uuid>,
     /// Set once the user confirms exit (with or without saving) so the
     /// close-request interceptor below stops re-cancelling the shutdown.
     exit_confirmed: bool,
+    /// In-flight save or export on a worker thread, if any.
+    bg_job: Option<BgJob>,
+    /// Close the app once `bg_job` finishes (set when the user closes or
+    /// picks "Save & exit" while a save is still writing).
+    exit_after_job: bool,
 
     last_autosave: Instant,
     autosave_interval: Duration,
@@ -1104,9 +1330,6 @@ impl DoodlApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::platform::ensure_dirs();
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        let mut visuals = egui::Visuals::dark();
-        visuals.selection.bg_fill = Color32::from_rgb(0, 150, 220);
-        cc.egui_ctx.set_visuals(visuals);
         // Labels are selectable by default, so a click on a brush row would
         // highlight its text. Rows handle their own clicks instead.
         cc.egui_ctx.global_style_mut(|s| s.interaction.selectable_labels = false);
@@ -1141,6 +1364,20 @@ impl DoodlApp {
             shape_draft: None,
             shape_fill: false,
             fill_tolerance: 5.0,
+            wand_contiguous: true,
+            gradient_stops: vec![(0.0, [255, 94, 98, 255]), (1.0, [92, 58, 255, 255])],
+            gradient_sel: 0,
+            gradient_picker_open: false,
+            gradient_tiles: Vec::new(),
+            gradient_radial: false,
+            color_content_h: 0.0,
+            brush_controls_h: 0.0,
+            text_draft: None,
+            text_size: 48.0,
+            smudge_strength: 60.0,
+            liquify_mode: LiquifyMode::Push,
+            liquify_strength: 50.0,
+            pixel_stroke: None,
             hover_last: None,
             hover_angle: 0.0,
             select_draft: None,
@@ -1171,7 +1408,7 @@ impl DoodlApp {
                 let (h, s, v) = rgb_to_hsv(20, 20, 20);
                 (h, s, v)
             },
-            recent_colors: Vec::new(),
+            history_name_draft: String::new(),
             pending_undo_doc: None,
             sv_tex: None,
             cursor_canvas: None,
@@ -1206,7 +1443,12 @@ impl DoodlApp {
             show_welcome: true,
             show_brush_library: false,
             show_shortcuts: false,
+            rebinding: None,
             show_about: false,
+            show_export: false,
+            export_format: ExportFormat::Png,
+            export_scale_pct: 100,
+            export_jpeg_quality: 90,
             show_licences: false,
             licences_page: 0,
             show_new_doc: false,
@@ -1217,8 +1459,11 @@ impl DoodlApp {
             welcome_art: None,
             confirm_pending: None,
             rename_target: None,
+            adjust_edit: None,
             layer_drag: None,
             exit_confirmed: false,
+            bg_job: None,
+            exit_after_job: false,
             last_autosave: Instant::now(),
             autosave_interval: Duration::from_secs(60),
             frame_count: 0,
@@ -1475,10 +1720,7 @@ impl DoodlApp {
 
     /// Apply the theme's egui visuals.
     fn apply_theme(&self, ctx: &egui::Context) {
-        match self.settings.theme {
-            Theme::Dark => ctx.set_visuals(egui::Visuals::dark()),
-            Theme::Light => ctx.set_visuals(egui::Visuals::light()),
-        }
+        apply_style(ctx, self.settings.theme);
     }
 
     /// Current canvas checker style from settings.
@@ -1598,6 +1840,10 @@ impl DoodlApp {
         let mask_mode = self.mask_edit
             && self.tool.brush_tool().is_some()
             && self.doc.layers[idx].mask.is_some();
+        if !mask_mode && self.doc.layers[idx].adjust.is_some() {
+            self.status = "Adjustment layers don't hold pixels — paint on a pixel layer, or on its mask.".into();
+            return;
+        }
         let (before_full, mask_before, mask_px) = if mask_mode {
             let mask = self.doc.layers[idx].mask.clone().unwrap_or_default();
             let px: Vec<u8> = mask.iter().flat_map(|&m| [m, m, m, 255]).collect();
@@ -1721,6 +1967,453 @@ impl DoodlApp {
             let label = self.brush_stroke_label();
             self.end_stroke(label);
         }
+        self.commit_pixel_stroke();
+        self.commit_text_draft();
+    }
+
+    /// Places a new text draft at a canvas point, committing any previous one.
+    fn text_click(&mut self, x: f32, y: f32) {
+        self.commit_text_draft();
+        self.text_draft = Some(TextDraft {
+            anchor: (x.floor() as i32, y.floor() as i32),
+            text: String::new(),
+            size: self.text_size,
+            color: [self.fg[0], self.fg[1], self.fg[2]],
+        });
+    }
+
+    /// Feeds typed characters, Backspace, Enter and Escape to the open text draft.
+    fn pump_text_input(&mut self, ctx: &egui::Context) {
+        if self.text_draft.is_none() {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        let mut finish = false;
+        for ev in events {
+            match ev {
+                egui::Event::Text(s) => {
+                    if let Some(d) = self.text_draft.as_mut() {
+                        d.text.extend(s.chars().filter(|c| !c.is_control()));
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    ..
+                } => match key {
+                    egui::Key::Backspace => {
+                        if let Some(d) = self.text_draft.as_mut() {
+                            d.text.pop();
+                        }
+                    }
+                    egui::Key::Enter => {
+                        if let Some(d) = self.text_draft.as_mut() {
+                            d.text.push('\n');
+                        }
+                    }
+                    egui::Key::Escape => finish = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if finish {
+            self.commit_text_draft();
+        }
+    }
+
+    /// Rasterizes the open text draft onto its own new layer above the active
+    /// one, as one undo step. The layer is named after the text.
+    fn commit_text_draft(&mut self) {
+        let Some(draft) = self.text_draft.take() else {
+            return;
+        };
+        if draft.text.trim().is_empty() {
+            return;
+        }
+        let bitmap = match crate::text::rasterize(
+            ui_font_bytes(),
+            &draft.text,
+            draft.size,
+            draft.color,
+            crate::text::TextAlign::Left,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = format!("Text failed: {e}");
+                return;
+            }
+        };
+        if bitmap.w == 0 || bitmap.h == 0 {
+            return;
+        }
+        self.commit_transform();
+        let (ax, ay) = draft.anchor;
+        let first_line = draft.text.lines().next().unwrap_or("").trim();
+        let mut name: String = first_line.chars().take(24).collect();
+        if first_line.chars().count() > 24 {
+            name.push('…');
+        }
+        let before = self.doc.clone();
+        let id = self.doc.add_layer(Some(format!("Text: {name}")));
+        let idx = self.doc.find_layer(id).unwrap_or(self.doc.active);
+        let (w, h) = (self.doc.width as usize, self.doc.height as usize);
+        crate::text::composite_over(&mut self.doc.layers[idx].pixels, w, h, &bitmap, ax, ay);
+        self.doc.touch_layer(idx);
+        let after = self.doc.clone();
+        self.history.push_structure("Text", &before, &after);
+        self.mark_composite_dirty();
+        self.status = format!("Text layer added — undo: {}", self.history.undo_label().unwrap_or(""));
+    }
+
+    /// Popup body for the gradient tool: a big preview bar with draggable colour
+    /// stops underneath (click the track to add one), the selected stop's
+    /// opacity/colour/location, and a grid of presets.
+    fn gradient_editor(&mut self, ui: &mut egui::Ui) {
+        use egui::color_picker::{color_picker_color32, Alpha};
+        ui.set_width(300.0);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        if self.gradient_stops.len() < 2 {
+            self.gradient_stops = vec![(0.0, self.fg), (1.0, self.bg)];
+        }
+        self.gradient_sel = self.gradient_sel.min(self.gradient_stops.len() - 1);
+
+        let width = ui.available_width();
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, 52.0), egui::Sense::hover());
+        let bar = row.shrink2(Vec2::new(9.0, 0.0));
+        gradient_strip(ui, bar, &self.gradient_stops, false, 6.0);
+
+        // Stop track: click empty space to add a stop, drag markers to move them.
+        let (track_row, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), egui::Sense::hover());
+        let track = egui::Rect::from_min_max(
+            egui::pos2(bar.left() - 9.0, track_row.top()),
+            egui::pos2(bar.right() + 9.0, track_row.bottom()),
+        );
+        let track_resp = ui.interact(track, ui.id().with("gstop_track"), egui::Sense::click());
+        if track_resp.clicked() {
+            if let Some(p) = track_resp.interact_pointer_pos() {
+                let pos = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+                let sorted = crate::filters::sorted_stops(&self.gradient_stops);
+                let c = crate::filters::sample_stops(&sorted, pos).map(|v| v.round() as u8);
+                self.gradient_stops.push((pos, c));
+                self.gradient_sel = self.gradient_stops.len() - 1;
+            }
+        }
+        let mut hits = Vec::new();
+        for i in 0..self.gradient_stops.len() {
+            let cx = bar.left() + self.gradient_stops[i].0 * bar.width();
+            let r = egui::Rect::from_center_size(
+                egui::pos2(cx, track.center().y),
+                Vec2::new(16.0, 22.0),
+            );
+            let resp = ui.interact(r, ui.id().with(("gstop", i)), egui::Sense::click_and_drag());
+            if resp.clicked() || resp.drag_started() {
+                self.gradient_sel = i;
+            }
+            if resp.dragged() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    self.gradient_stops[i].0 = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+                }
+            }
+            hits.push(resp.hovered() || resp.dragged());
+        }
+        // Interact in stored order so ids stay stable; paint the selected one last.
+        let mut order: Vec<usize> = (0..self.gradient_stops.len()).collect();
+        order.retain(|&i| i != self.gradient_sel);
+        order.push(self.gradient_sel);
+        for i in order {
+            let (pos, c) = self.gradient_stops[i];
+            let cx = bar.left() + pos * bar.width();
+            let (top, bottom) = (track.top() + 1.0, track.bottom() - 1.0);
+            let pts = vec![
+                egui::pos2(cx, top),
+                egui::pos2(cx + 7.0, top + 7.0),
+                egui::pos2(cx + 7.0, bottom),
+                egui::pos2(cx - 7.0, bottom),
+                egui::pos2(cx - 7.0, top + 7.0),
+            ];
+            let selected = i == self.gradient_sel;
+            let outline = if selected {
+                egui::Stroke::new(2.0, Color32::WHITE)
+            } else if hits[i] {
+                egui::Stroke::new(1.5, Color32::from_gray(220))
+            } else {
+                egui::Stroke::new(1.0, Color32::from_gray(130))
+            };
+            ui.painter().add(egui::Shape::convex_polygon(
+                pts,
+                Color32::from_rgb(c[0], c[1], c[2]),
+                outline,
+            ));
+        }
+
+        let sel = self.gradient_sel;
+        let can_delete = self.gradient_stops.len() > 2;
+        ui.horizontal(|ui| {
+            ui.label("Opacity");
+            let mut pct = f32::from(self.gradient_stops[sel].1[3]) / 255.0 * 100.0;
+            if ui
+                .add(
+                    egui::Slider::new(&mut pct, 0.0..=100.0)
+                        .fixed_decimals(0)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                self.gradient_stops[sel].1[3] = (pct / 100.0 * 255.0).round() as u8;
+            }
+        });
+        let mut delete = false;
+        ui.horizontal(|ui| {
+            ui.label("Color");
+            let c = self.gradient_stops[sel].1;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), egui::Sense::click());
+            ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(c[0], c[1], c[2]));
+            ui.painter().rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.0, if self.gradient_picker_open { ACCENT } else { Color32::from_gray(110) }),
+                egui::StrokeKind::Inside,
+            );
+            if resp.on_hover_text("Edit this stop's colour").clicked() {
+                self.gradient_picker_open = !self.gradient_picker_open;
+            }
+            ui.label("Location");
+            let mut loc = self.gradient_stops[sel].0 * 100.0;
+            if ui
+                .add(egui::DragValue::new(&mut loc).range(0.0..=100.0).suffix("%").fixed_decimals(0))
+                .changed()
+            {
+                self.gradient_stops[sel].0 = (loc / 100.0).clamp(0.0, 1.0);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(can_delete, |ui| {
+                    if icon_button(
+                        ui,
+                        egui::include_image!("../assets/icons/trash-2.svg"),
+                        Color32::from_gray(200),
+                        "Delete this colour stop",
+                    )
+                    .clicked()
+                    {
+                        delete = true;
+                    }
+                });
+            });
+        });
+        if delete && can_delete {
+            self.gradient_stops.remove(sel);
+            self.gradient_sel = sel.saturating_sub(1).min(self.gradient_stops.len() - 1);
+        }
+        if self.gradient_picker_open {
+            let sel = self.gradient_sel;
+            let a = self.gradient_stops[sel].1[3];
+            let c = self.gradient_stops[sel].1;
+            let mut col = Color32::from_rgb(c[0], c[1], c[2]);
+            if color_picker_color32(ui, &mut col, Alpha::Opaque) {
+                self.gradient_stops[sel].1 = [col.r(), col.g(), col.b(), a];
+            }
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            if icon_button(
+                ui,
+                egui::include_image!("../assets/icons/swap.svg"),
+                Color32::from_gray(200),
+                "Reverse the gradient",
+            )
+            .clicked()
+            {
+                for s in &mut self.gradient_stops {
+                    s.0 = 1.0 - s.0;
+                }
+            }
+            if ui
+                .small_button("FG to BG")
+                .on_hover_text("Use the current foreground and background colours")
+                .clicked()
+            {
+                self.gradient_stops = vec![(0.0, self.fg), (1.0, self.bg)];
+                self.gradient_sel = 0;
+            }
+            if ui
+                .small_button("FG to transparent")
+                .on_hover_text("Fade the foreground colour out")
+                .clicked()
+            {
+                self.gradient_stops =
+                    vec![(0.0, self.fg), (1.0, [self.fg[0], self.fg[1], self.fg[2], 0])];
+                self.gradient_sel = 0;
+            }
+        });
+        ui.separator();
+
+        if self.gradient_tiles.is_empty() {
+            for (_, colors) in GRADIENT_PRESETS {
+                let img = gradient_tile_image(colors, 48);
+                self.gradient_tiles.push(ui.ctx().load_texture(
+                    "gradient-tile",
+                    img,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+        let tiles: Vec<egui::TextureId> = self.gradient_tiles.iter().map(|t| t.id()).collect();
+        let mut chosen = None;
+        egui::ScrollArea::vertical()
+            .id_salt("gradient_presets_scroll")
+            .max_height(190.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(7.0);
+                    for (i, (name, _)) in GRADIENT_PRESETS.iter().enumerate() {
+                        let resp = ui.add(
+                            egui::Image::new((tiles[i], Vec2::splat(48.0)))
+                                .corner_radius(6.0)
+                                .sense(egui::Sense::click()),
+                        );
+                        if resp.hovered() {
+                            ui.painter().rect_stroke(
+                                resp.rect,
+                                6.0,
+                                egui::Stroke::new(2.0, ACCENT),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        if resp.on_hover_text(*name).clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+            });
+        if let Some(i) = chosen {
+            let colors = GRADIENT_PRESETS[i].1;
+            let last = (colors.len() - 1).max(1) as f32;
+            self.gradient_stops = colors
+                .iter()
+                .enumerate()
+                .map(|(k, c)| (k as f32 / last, [c[0], c[1], c[2], 255]))
+                .collect();
+            self.gradient_sel = 0;
+        }
+    }
+
+    /// Shows the open text draft over the canvas. Approximate; the committed pixels
+    /// are rasterized with the same font and size.
+    fn paint_text_draft(&self, ui: &egui::Ui, img: egui::Rect) {
+        let Some(d) = self.text_draft.as_ref() else {
+            return;
+        };
+        let zoom = self.zoom;
+        let pos = img.min + egui::vec2(d.anchor.0 as f32, d.anchor.1 as f32) * zoom;
+        let color = Color32::from_rgb(d.color[0], d.color[1], d.color[2]);
+        let shown = format!("{}|", d.text);
+        ui.painter_at(img).text(
+            pos,
+            egui::Align2::LEFT_TOP,
+            shown,
+            egui::FontId::proportional(d.size * zoom),
+            color,
+        );
+    }
+
+    fn begin_pixel_stroke(&mut self, canvas: (f32, f32), pressure: f32) {
+        self.commit_active_stroke();
+        let Some(idx) = self.layer_editable() else { return };
+        let (w, h) = (self.doc.width as usize, self.doc.height as usize);
+        let before_full = self.doc.layers[idx].pixels.clone();
+        let radius = (self.brush.size * 0.5).max(0.5);
+        let engine = if self.tool == Tool::Smudge {
+            let mut engine = Smudge::new();
+            engine.start(&before_full, w, h, canvas.0, canvas.1, radius);
+            PixelEngine::Smudge {
+                engine,
+                strength: self.smudge_strength / 100.0,
+            }
+        } else {
+            PixelEngine::Liquify {
+                warp: LiquifyWarp::new(w, h),
+                mode: self.liquify_mode,
+                strength: self.liquify_strength / 100.0,
+            }
+        };
+        self.pixel_stroke = Some(PixelStroke {
+            layer_idx: idx,
+            before_full,
+            mask: self.selection_mask(),
+            alpha_lock: self.doc.layers[idx].alpha_lock,
+            dirty: None,
+            last: canvas,
+            radius,
+            engine,
+        });
+        self.stamp_pixel_stroke(canvas, pressure);
+    }
+
+    /// Lays stamps from the last point to `to`, spaced at a quarter radius so fast
+    /// pointer moves leave no gaps.
+    fn stamp_pixel_stroke(&mut self, to: (f32, f32), pressure: f32) {
+        let (w, h) = (self.doc.width as usize, self.doc.height as usize);
+        let Some(st) = self.pixel_stroke.as_mut() else { return };
+        let Some(layer) = self.doc.layers.get_mut(st.layer_idx) else { return };
+        let from = st.last;
+        st.last = to;
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let spacing = (st.radius * 0.25).max(1.0);
+        let steps = ((dx.hypot(dy) / spacing).ceil() as usize).clamp(1, 4096);
+        let (sx, sy) = (dx / steps as f32, dy / steps as f32);
+        let amount = pressure.clamp(0.0, 1.0);
+        let radius = st.radius;
+        let before = st.before_full.as_slice();
+        let mask = st.mask.as_deref();
+        let alpha_lock = st.alpha_lock;
+        let px = layer.pixels.as_mut_slice();
+        let mut touched: Option<IRect> = None;
+        for i in 1..=steps {
+            let x = from.0 + sx * i as f32;
+            let y = from.1 + sy * i as f32;
+            let rc = match &mut st.engine {
+                PixelEngine::Smudge { engine, strength } => {
+                    engine.dab(px, w, h, x, y, radius, *strength * amount)
+                }
+                PixelEngine::Liquify { warp, mode, strength } => {
+                    warp.dab(*mode, x, y, radius, *strength * amount, (sx, sy));
+                    let rc = disc_rect(x, y, radius, w, h);
+                    warp.warp_region_into(before, px, rc);
+                    Some(rc)
+                }
+            };
+            if let Some(rc) = rc.filter(|rc| rc.2 > rc.0 && rc.3 > rc.1) {
+                restore_outside_mask(px, before, w, rc, mask);
+                let r = rect_to_irect(rc);
+                if alpha_lock {
+                    restore_alpha(px, before, w as u32, r);
+                }
+                touched = Some(match touched {
+                    None => r,
+                    Some(t) => t.union(&r),
+                });
+            }
+        }
+        let Some(t) = touched else { return };
+        st.dirty = Some(match st.dirty {
+            None => t,
+            Some(d) => d.union(&t),
+        });
+        let idx = st.layer_idx;
+        self.doc.touch_layer(idx);
+        self.mark_display_rect(t);
+    }
+
+    fn commit_pixel_stroke(&mut self) {
+        let Some(st) = self.pixel_stroke.take() else { return };
+        let Some(dirty) = st.dirty else { return };
+        let label = match st.engine {
+            PixelEngine::Smudge { .. } => "Smudge stroke",
+            PixelEngine::Liquify { .. } => "Liquify stroke",
+        };
+        self.push_rect_history(st.layer_idx, dirty, &st.before_full, label.to_string());
     }
 
     /// Undo label for the stroke in progress (pen-eraser strokes stay truthful).
@@ -1856,6 +2549,40 @@ impl DoodlApp {
         }
     }
 
+    /// Runs a whole-layer pixel operation on the active layer as one undo
+    /// step. With a selection only pixels inside it change; alpha lock keeps
+    /// every pixel's alpha.
+    fn apply_pixel_filter(&mut self, label: &str, op: impl FnOnce(&mut [u8], usize, usize)) {
+        self.commit_transform();
+        let Some(idx) = self.layer_editable() else {
+            return;
+        };
+        let (w, h) = (self.doc.width as usize, self.doc.height as usize);
+        let before_full = self.doc.layers[idx].pixels.clone();
+        let mut work = before_full.clone();
+        op(&mut work, w, h);
+        if let Some(mask) = self.selection_mask() {
+            for (i, &m) in mask.iter().enumerate() {
+                if m == 0 {
+                    work[i * 4..i * 4 + 4].copy_from_slice(&before_full[i * 4..i * 4 + 4]);
+                }
+            }
+        }
+        if self.doc.layers[idx].alpha_lock {
+            let full = IRect::new(0, 0, self.doc.width, self.doc.height);
+            restore_alpha(&mut work, &before_full, self.doc.width, full);
+        }
+        if work == before_full {
+            self.status = format!("{label}: nothing changed.");
+            return;
+        }
+        self.doc.layers[idx].pixels = work;
+        self.doc.touch_layer(idx);
+        let full = IRect::new(0, 0, self.doc.width, self.doc.height);
+        self.push_rect_history(idx, full, &before_full, label.to_string());
+        self.mark_composite_dirty();
+    }
+
     /// Normalize a shape/select drag into an integer rect. With `square`,
     /// the rect is constrained to a square extending from the anchor.
     pub(crate) fn normalize_drag(a: (f32, f32), b: (f32, f32), square: bool) -> IRect {
@@ -1895,6 +2622,10 @@ impl DoodlApp {
             self.status = "Group selected — pick a layer inside it to paint.".into();
             return None;
         }
+        if self.doc.active_layer().adjust.is_some() {
+            self.status = "Adjustment layers don't hold pixels — pick a pixel layer.".into();
+            return None;
+        }
         Some(self.doc.active)
     }
 
@@ -1910,6 +2641,26 @@ impl DoodlApp {
             self.status = e.to_string();
         }
         self.mark_composite_dirty();
+    }
+
+    /// Opens the adjustment editor for layer `idx`. Any editor already open is
+    /// cancelled first so its live preview is not left behind.
+    fn open_adjust_edit(&mut self, idx: usize) {
+        self.cancel_adjust_edit();
+        if let Some(l) = self.doc.layers.get(idx) {
+            if let Some(kind) = l.adjust {
+                self.adjust_edit = Some(AdjustEdit { id: l.id, before: kind });
+            }
+        }
+    }
+
+    /// Drops the adjustment editor, restoring the layer's original filter.
+    fn cancel_adjust_edit(&mut self) {
+        let Some(edit) = self.adjust_edit.take() else { return };
+        if let Some(idx) = self.doc.layers.iter().position(|l| l.id == edit.id) {
+            let _ = self.doc.set_adjustment(idx, edit.before);
+            self.mark_composite_dirty();
+        }
     }
 
     /// Current selection as a canvas-sized mask (255 = inside), or None when
@@ -1935,7 +2686,65 @@ impl DoodlApp {
 
     // ---------------- shapes ----------------
 
+    /// Selects the pixels similar to the clicked pixel on the active layer.
+    /// Loops are stored in `Selection::outline` separated by NaN points.
+    fn magic_wand_at(&mut self, x: i32, y: i32) {
+        let (w, h) = (self.doc.width as usize, self.doc.height as usize);
+        if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
+            return;
+        }
+        let tolerance = (self.fill_tolerance * 2.55).round().clamp(0.0, 255.0) as u8;
+        let layer = &self.doc.layers[self.doc.active];
+        let Some(sel) = crate::magic_wand::select(
+            &layer.pixels,
+            w,
+            h,
+            x as usize,
+            y as usize,
+            tolerance,
+            self.wand_contiguous,
+        ) else {
+            self.status = "Magic wand: nothing selected".into();
+            return;
+        };
+        let (x0, y0, x1, y1) = sel.bounds;
+        let count = sel.mask.iter().filter(|&&m| m > 0).count();
+        let mut outline = Vec::new();
+        for ring in &sel.loops {
+            if !outline.is_empty() {
+                outline.push((f32::NAN, f32::NAN));
+            }
+            outline.extend_from_slice(ring);
+        }
+        self.selection = Some(Selection {
+            shape: SelectionShape::Polygon,
+            bounds: IRect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32),
+            mask: Some(sel.mask),
+            outline,
+        });
+        self.status = format!("Magic wand: {count} px selected");
+    }
+
+    /// Paints the Gradient tool's two colours along the drag (linear, or radial
+    /// from the drag start), clipped to any selection.
+    fn commit_gradient(&mut self, draft: ShapeDraft) {
+        if draft.start == draft.end {
+            self.status = "Gradient: drag to set its direction.".into();
+            return;
+        }
+        let stops = self.gradient_stops.clone();
+        let radial = self.gradient_radial;
+        let (a, b) = (draft.start, draft.end);
+        self.apply_pixel_filter("Gradient", move |px, w, h| {
+            crate::filters::gradient_stops(px, w, h, None, a, b, radial, &stops)
+        });
+    }
+
     fn commit_shape(&mut self, draft: ShapeDraft, square: bool) {
+        if draft.tool == Tool::Gradient {
+            self.commit_gradient(draft);
+            return;
+        }
         let Some(layer_idx) = self.layer_editable() else {
             return;
         };
@@ -2983,37 +3792,132 @@ impl DoodlApp {
         self.refresh_display(ctx);
     }
 
-    fn do_save(&mut self) -> Result<(), ForgeError> {
+    fn run_export(&mut self) {
+        if self.bg_job.is_some() {
+            self.status = "Wait for the current save or export to finish.".into();
+            return;
+        }
         self.commit_transform();
-        let path = match &self.current_path {
-            Some(p) => p.clone(),
-            None => match crate::platform::pick_save_project() {
-                Some(p) => {
-                    let p = ensure_ext(p, "doodl");
-                    p
+        self.commit_active_stroke();
+        let format = self.export_format;
+        let picked = match format {
+            ExportFormat::Png => crate::platform::pick_export_png().map(|p| ensure_ext(p, "png")),
+            ExportFormat::Jpeg => crate::platform::pick_export_jpeg().map(|p| ensure_ext(p, "jpg")),
+        };
+        let Some(path) = picked else {
+            return;
+        };
+        let scale = self.export_scale_pct as f32 / 100.0;
+        let quality = self.export_jpeg_quality;
+        let doc = self.doc.clone();
+        let thread_path = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = match format {
+                ExportFormat::Png => {
+                    crate::formats::export_png_scaled(&doc, &thread_path, scale)
                 }
+                ExportFormat::Jpeg => {
+                    crate::formats::export_jpeg_scaled(&doc, &thread_path, quality, scale)
+                }
+            };
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+        self.status = format!("Exporting {}…", path.display());
+        self.bg_job = Some(BgJob {
+            rx,
+            kind: BgJobKind::Export { path },
+        });
+    }
+
+    /// Writes the project on a worker thread. Clears the dirty flag up front
+    /// so edits made during the write re-dirty the document; `poll_bg_job`
+    /// restores it if the write fails.
+    fn start_save(&mut self, save_as: bool) -> Result<(), ForgeError> {
+        if self.bg_job.is_some() {
+            self.status = "Wait for the current save or export to finish.".into();
+            return Err(ForgeError::Cancelled);
+        }
+        self.commit_transform();
+        self.commit_active_stroke();
+        let path = match (&self.current_path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => match crate::platform::pick_save_project() {
+                Some(p) => ensure_ext(p, "doodl"),
                 None => return Err(ForgeError::Cancelled),
             },
         };
-        crate::formats::save_native(&self.doc, &path)?;
+        let doc = self.doc.clone();
+        let thread_path = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = crate::formats::save_native(&doc, &thread_path);
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
         self.doc.mark_saved();
-        self.push_recent(path.to_string_lossy().to_string());
-        self.status = format!("Saved {}", path.display());
+        self.status = format!("Saving {}…", path.display());
+        self.bg_job = Some(BgJob {
+            rx,
+            kind: BgJobKind::Save { path },
+        });
         Ok(())
     }
 
+    fn do_save(&mut self) -> Result<(), ForgeError> {
+        self.start_save(false)
+    }
+
     fn do_save_as(&mut self) -> Result<(), ForgeError> {
-        self.commit_transform();
-        match crate::platform::pick_save_project() {
-            Some(p) => {
-                let p = ensure_ext(p, "doodl");
-                self.current_path = Some(p.clone());
-                self.doc.mark_saved();
-                self.push_recent(p.to_string_lossy().to_string());
-                self.status = format!("Saved {}", p.display());
-                Ok(())
+        self.start_save(true)
+    }
+
+    /// Applies the result of the worker job started by a save or export.
+    fn poll_bg_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.bg_job.as_ref() else {
+            return;
+        };
+        let outcome = match job.rx.try_recv() {
+            Ok(res) => res,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
             }
-            None => Err(ForgeError::Cancelled),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("background job stopped unexpectedly".to_string())
+            }
+        };
+        let Some(job) = self.bg_job.take() else {
+            return;
+        };
+        let succeeded = outcome.is_ok();
+        match (job.kind, outcome) {
+            (BgJobKind::Save { path, .. }, Ok(())) => {
+                self.push_recent(path.to_string_lossy().to_string());
+                self.status = format!("Saved {}", path.display());
+                self.current_path = Some(path);
+                let _ = std::fs::remove_file(crate::platform::recovery_file());
+            }
+            (BgJobKind::Save { .. }, Err(e)) => {
+                self.doc.dirty = true;
+                self.error = Some(format!("Save failed: {e}"));
+            }
+            (BgJobKind::Export { path }, Ok(())) => {
+                self.status = format!("Exported {}", path.display());
+            }
+            (BgJobKind::Export { .. }, Err(e)) => {
+                self.error = Some(format!("Export failed: {e}"));
+            }
+        }
+        if self.exit_after_job {
+            self.exit_after_job = false;
+            if succeeded {
+                if self.doc.dirty {
+                    self.confirm_pending = Some("confirm_exit".into());
+                } else {
+                    self.exit_confirmed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
         }
     }
 
@@ -3360,29 +4264,187 @@ fn dashed_polyline(
     }
 }
 
+/// Retargetable feedback with immediate press-down and a gentle release.
+fn motion_feedback(ui: &egui::Ui, resp: &egui::Response, channel: &str, target: bool) -> f32 {
+    let duration = if channel == "press" && target { 0.0 } else { ui.style().animation_time };
+    ui.ctx().animate_bool_with_time_and_easing(resp.id.with(channel), target, duration,
+        egui::emath::easing::cubic_out)
+}
 /// SVG tool button (up to 40px; shrinks with the rail). Returns true when clicked.
 fn icon_tool_button(ui: &mut egui::Ui, tool: Tool, selected: bool, size: f32) -> bool {
     let size = Vec2::splat(size.clamp(24.0, 40.0));
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let resp = resp.on_hover_text(format!("{} — click to select", tool.name()));
+    let resp = resp.on_hover_text(tool.name());
+    let hover = motion_feedback(ui, &resp, "hover", resp.hovered());
+    let selection = motion_feedback(ui, &resp, "selection", selected);
+    let press = motion_feedback(ui, &resp, "press", resp.is_pointer_button_down_on());
     let painter = ui.painter_at(rect);
-    if selected {
-        painter.rect_filled(rect, size.x * 0.2, Color32::from_rgb(0, 140, 210));
-    } else if resp.hovered() {
-        painter.rect_filled(rect, size.x * 0.2, Color32::from_gray(52));
-    }
-    let tint = if selected || resp.hovered() {
-        Color32::WHITE
-    } else {
-        Color32::from_gray(175)
-    };
-    let icon_px = (size.x * 0.55).clamp(14.0, 22.0);
+    painter.rect_filled(rect.shrink(press), size.x * 0.2,
+        ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(hover));
+    painter.rect_filled(rect.shrink(press), size.x * 0.2,
+        ui.visuals().selection.bg_fill.gamma_multiply(selection));
+    let tint = ui.visuals().text_color().lerp_to_gamma(ui.visuals().selection.stroke.color, selection);
+    let icon_px = (size.x * 0.55).clamp(14.0, 22.0) * (1.0 - press * 0.08);
     let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_px));
     egui::Image::new(tool.icon())
         .fit_to_exact_size(Vec2::splat(icon_px))
         .tint(tint)
         .paint_at(ui, icon_rect);
     resp.clicked()
+}
+
+/// Preset gradients as (name, colours spread evenly from 0 to 1).
+const GRADIENT_PRESETS: &[(&str, &[[u8; 3]])] = &[
+    ("Gold", &[[28, 30, 40], [250, 200, 0]]),
+    ("Black to white", &[[0, 0, 0], [255, 255, 255]]),
+    ("Midnight", &[[110, 120, 150], [10, 30, 90], [0, 0, 10]]),
+    ("Shadow", &[[40, 40, 44], [0, 0, 0]]),
+    ("Silver", &[[255, 255, 255], [90, 90, 96]]),
+    ("Spectrum", &[[220, 40, 120], [250, 200, 40], [60, 200, 120]]),
+    ("Royal", &[[20, 20, 200], [210, 150, 50], [10, 10, 130]]),
+    ("Blood", &[[10, 0, 0], [210, 10, 10]]),
+    ("Rose", &[[255, 255, 255], [255, 70, 70]]),
+    ("Lime", &[[210, 255, 210], [20, 255, 20]]),
+    ("Periwinkle", &[[255, 255, 255], [40, 60, 255]]),
+    ("Aqua", &[[20, 230, 210], [240, 150, 40]]),
+    ("Meadow", &[[200, 230, 170], [120, 180, 240]]),
+    ("Lava", &[[20, 0, 0], [190, 0, 0], [255, 200, 60]]),
+    ("Peach", &[[255, 130, 90], [240, 170, 110]]),
+    ("Neon", &[[255, 0, 200], [120, 0, 255], [0, 220, 255]]),
+    ("Sunset", &[[255, 94, 98], [92, 58, 255]]),
+    ("Ocean", &[[0, 198, 255], [0, 82, 212]]),
+    ("Fire", &[[255, 224, 71], [214, 40, 40]]),
+    ("Forest", &[[168, 224, 99], [20, 94, 74]]),
+    ("Candy", &[[255, 154, 206], [120, 115, 245]]),
+    ("Dusk", &[[20, 30, 80], [170, 70, 150], [255, 170, 90]]),
+    (
+        "Rainbow",
+        &[[230, 40, 40], [250, 220, 40], [40, 200, 80], [40, 150, 250], [180, 60, 240]],
+    ),
+    ("Violet", &[[250, 60, 255], [60, 20, 200]]),
+];
+
+/// Square preview of a preset, running corner to corner.
+fn gradient_tile_image(colors: &[[u8; 3]], size: usize) -> ColorImage {
+    let stops: Vec<(f32, [u8; 4])> = colors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i as f32 / (colors.len() - 1).max(1) as f32, [c[0], c[1], c[2], 255]))
+        .collect();
+    let mut px = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let t = (x + y) as f32 / (2 * size - 2) as f32;
+            let c = crate::filters::sample_stops(&stops, t);
+            px.extend_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, 255]);
+        }
+    }
+    ColorImage::from_rgba_unmultiplied([size, size], &px)
+}
+
+/// Strip showing the gradient over a checkerboard, so transparent stops read
+/// correctly. Clicking it opens the gradient editor.
+fn gradient_preview_bar(ui: &mut egui::Ui, stops: &[(f32, [u8; 4])]) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(150.0, 22.0), egui::Sense::click());
+    gradient_strip(ui, rect, stops, resp.hovered(), 3.0);
+    resp
+}
+
+fn gradient_strip(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    stops: &[(f32, [u8; 4])],
+    hovered: bool,
+    rounding: f32,
+) {
+    let painter = ui.painter_at(rect);
+    let cell = 6.0;
+    let cols = (rect.width() / cell).ceil() as i32;
+    let rows = (rect.height() / cell).ceil() as i32;
+    for cy in 0..rows {
+        for cx in 0..cols {
+            let shade = if (cx + cy) % 2 == 0 { 200 } else { 150 };
+            let min = rect.min + Vec2::new(cx as f32 * cell, cy as f32 * cell);
+            painter.rect_filled(
+                egui::Rect::from_min_size(min, Vec2::splat(cell)),
+                0.0,
+                Color32::from_gray(shade),
+            );
+        }
+    }
+    let mut pts = crate::filters::sorted_stops(stops);
+    if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+        if first.0 > 0.0 {
+            pts.insert(0, (0.0, first.1));
+        }
+        if last.0 < 1.0 {
+            pts.push((1.0, last.1));
+        }
+        let mut mesh = egui::Mesh::default();
+        for (p, c) in &pts {
+            let x = rect.left() + p * rect.width();
+            let col = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+            mesh.colored_vertex(egui::pos2(x, rect.top()), col);
+            mesh.colored_vertex(egui::pos2(x, rect.bottom()), col);
+        }
+        for i in 0..pts.len() as u32 - 1 {
+            let b = i * 2;
+            mesh.add_triangle(b, b + 1, b + 2);
+            mesh.add_triangle(b + 1, b + 3, b + 2);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    painter.rect_stroke(
+        rect,
+        rounding,
+        egui::Stroke::new(1.0, if hovered { ACCENT } else { Color32::from_gray(90) }),
+        egui::StrokeKind::Inside,
+    );
+}
+
+const ACCENT: Color32 = Color32::from_rgb(0, 150, 220);
+
+/// Doodl's look: one accent colour, rounded widgets, layered dark greys (or the
+/// light equivalent). Applied at startup and whenever the theme changes.
+fn apply_style(ctx: &egui::Context, theme: Theme) {
+    let dark = theme == Theme::Dark;
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
+    v.hyperlink_color = if dark {
+        Color32::from_rgb(90, 190, 255)
+    } else {
+        Color32::from_rgb(0, 110, 180)
+    };
+    v.window_corner_radius = egui::CornerRadius::same(10);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    let r = egui::CornerRadius::same(5);
+    v.widgets.noninteractive.corner_radius = r;
+    v.widgets.inactive.corner_radius = r;
+    v.widgets.hovered.corner_radius = r;
+    v.widgets.active.corner_radius = r;
+    v.widgets.open.corner_radius = r;
+    if dark {
+        v.panel_fill = Color32::from_rgb(28, 29, 32);
+        v.window_fill = Color32::from_rgb(34, 35, 39);
+        v.extreme_bg_color = Color32::from_rgb(18, 19, 21);
+        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(50, 52, 58);
+        v.widgets.inactive.bg_fill = Color32::from_rgb(50, 52, 58);
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(66, 69, 77);
+        v.widgets.hovered.bg_fill = Color32::from_rgb(66, 69, 77);
+        v.widgets.active.weak_bg_fill = Color32::from_rgb(0, 120, 180);
+        v.widgets.active.bg_fill = Color32::from_rgb(0, 120, 180);
+        v.window_stroke = egui::Stroke::new(1.0, Color32::from_rgb(64, 66, 72));
+    }
+    ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        s.spacing.button_padding = Vec2::new(8.0, 3.0);
+        s.spacing.interact_size.y = 22.0;
+    });
 }
 
 /// Layer visibility glyph: open eye when shown, struck-through eye when hidden.
@@ -3403,11 +4465,11 @@ fn icon_button(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
     let resp = resp.on_hover_text(tip);
-    if resp.hovered() {
-        ui.painter_at(rect)
-            .rect_filled(rect, 5.0, Color32::from_gray(52));
-    }
-    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+    let hover = motion_feedback(ui, &resp, "hover", resp.hovered());
+    let press = motion_feedback(ui, &resp, "press", resp.is_pointer_button_down_on());
+    ui.painter_at(rect).rect_filled(rect, 5.0,
+        ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(hover));
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0 * (1.0 - press * 0.08)));
     egui::Image::new(src)
         .fit_to_exact_size(Vec2::splat(15.0))
         .tint(if resp.hovered() {
@@ -3431,15 +4493,13 @@ fn icon_button_sized(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     let resp = resp.on_hover_text(tip);
-    let fill = if resp.is_pointer_button_down_on() {
-        Color32::from_gray(38)
-    } else if resp.hovered() {
-        Color32::from_gray(64)
-    } else {
-        Color32::from_gray(47)
-    };
-    ui.painter_at(rect).rect_filled(rect.shrink(1.0), 5.0, fill);
-    let icon = (size * 0.55).max(14.0);
+    let hover = motion_feedback(ui, &resp, "hover", resp.hovered());
+    let press = motion_feedback(ui, &resp, "press", resp.is_pointer_button_down_on());
+    let fill = ui.visuals().widgets.inactive.bg_fill
+        .lerp_to_gamma(ui.visuals().widgets.hovered.bg_fill, hover)
+        .lerp_to_gamma(ui.visuals().widgets.active.bg_fill, press);
+    ui.painter_at(rect).rect_filled(rect.shrink(1.0 + press), 5.0, fill);
+    let icon = (size * 0.55).max(14.0) * (1.0 - press * 0.08);
     egui::Image::new(src)
         .fit_to_exact_size(Vec2::splat(icon))
         .tint(if resp.hovered() {
@@ -3456,13 +4516,12 @@ fn icon_button_sized(
 /// short brush and pack names look adrift; this keeps them flush left.
 fn row_label(ui: &mut egui::Ui, width: f32, text: &str, active: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), egui::Sense::click());
-    if active {
-        ui.painter()
-            .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
-    } else if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
-    }
+    let hover = motion_feedback(ui, &resp, "hover", resp.hovered());
+    let selection = motion_feedback(ui, &resp, "selection", active);
+    ui.painter().rect_filled(rect, 2.0,
+        ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(hover));
+    ui.painter().rect_filled(rect, 2.0,
+        ui.visuals().selection.bg_fill.gamma_multiply(selection));
     let color = if active {
         ui.visuals().selection.stroke.color
     } else {
@@ -4040,6 +5099,8 @@ impl eframe::App for DoodlApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let frame_t0 = Instant::now();
+        let reduce_motion = self.settings.reduce_motion || crate::platform_win::system_reduced_motion();
+        ctx.global_style_mut(|s| s.animation_time = if reduce_motion { 0.0 } else { 0.16 });
         self.frame_count += 1;
         // Install the Windows pen hook (idempotent; enables real pressure).
         crate::platform_win::install_for_frame(frame);
@@ -4049,14 +5110,17 @@ impl eframe::App for DoodlApp {
         // confirmed the exit (otherwise "Exit without saving" would be
         // re-cancelled every frame and the app could never close).
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested
-            && !self.exit_confirmed
-            && self.doc.dirty
-            && self.confirm_pending.is_none()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_pending = Some("confirm_exit".into());
+        if close_requested && !self.exit_confirmed {
+            if self.bg_job.is_some() {
+                // Let the write finish so the file isn't cut off mid-save.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.exit_after_job = true;
+            } else if self.doc.dirty && self.confirm_pending.is_none() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_pending = Some("confirm_exit".into());
+            }
         }
+        self.poll_bg_job(&ctx);
 
         self.handle_shortcuts(&ctx);
         // Paint-on-mask only applies while a brush tool is active on a layer
@@ -4124,6 +5188,7 @@ impl eframe::App for DoodlApp {
             || self.move_op.is_some()
             || self.shape_draft.is_some()
             || self.select_draft.is_some()
+            || self.pixel_stroke.is_some()
         {
             ctx.request_repaint();
         }
@@ -4139,169 +5204,179 @@ impl eframe::App for DoodlApp {
 // ---------------------------------------------------------------------------
 
 impl DoodlApp {
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // Only a live text edit should swallow keys — clicking a regular
-        // widget (button/slider/combo) also sets egui's memory focus, and
-        // using that would silently disable every shortcut afterwards.
-        let typing = ctx.text_edit_focused();
-        let ctrl_held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-        ctx.input_mut(|i| {
-            if typing || ctrl_held {
-                return;
-            }
-            if i.key_pressed(egui::Key::B) {
-                self.tool = Tool::Brush;
-            }
-            if i.key_pressed(egui::Key::P) {
-                self.tool = Tool::Pencil;
-            }
-            if i.key_pressed(egui::Key::E) {
-                self.tool = Tool::Eraser;
-            }
-            if i.key_pressed(egui::Key::I) {
-                self.tool = Tool::Eyedropper;
-            }
-            if i.key_pressed(egui::Key::H) {
-                self.tool = Tool::Hand;
-            }
-            if i.key_pressed(egui::Key::G) {
-                self.tool = Tool::Fill;
-            }
-            if i.key_pressed(egui::Key::L) {
-                self.tool = Tool::Line;
-            }
-            if i.key_pressed(egui::Key::U) {
-                self.tool = Tool::Rectangle;
-            }
-            if i.key_pressed(egui::Key::O) {
-                self.tool = Tool::Ellipse;
-            }
-            if i.key_pressed(egui::Key::M) {
-                self.tool = Tool::RectSelect;
-            }
-            if i.key_pressed(egui::Key::V) {
-                self.tool = Tool::Move;
-            }
-            if i.key_pressed(egui::Key::C) {
-                self.tool = Tool::Crop;
-            }
-            if i.key_pressed(egui::Key::Enter) {
-                // Close an in-progress polygon / smooth selection.
-                if self.tool == Tool::RectSelect
-                    && matches!(
-                        self.select_shape,
-                        SelectionShape::Polygon | SelectionShape::Smooth
-                    )
-                    && !self.poly_points.is_empty()
-                {
-                    self.close_poly_points();
-                }
-            }
-            if i.key_pressed(egui::Key::X) {
+    /// Runs one bound action. Tool actions switch the tool; the rest mirror the menu commands.
+    fn run_shortcut(&mut self, ctx: &egui::Context, action: crate::keymap::Action) {
+        use crate::keymap::Action as A;
+        let tool = match action {
+            A::Brush => Some(Tool::Brush),
+            A::Pencil => Some(Tool::Pencil),
+            A::Eraser => Some(Tool::Eraser),
+            A::Eyedropper => Some(Tool::Eyedropper),
+            A::Hand => Some(Tool::Hand),
+            A::Fill => Some(Tool::Fill),
+            A::Line => Some(Tool::Line),
+            A::Gradient => Some(Tool::Gradient),
+            A::MagicWand => Some(Tool::MagicWand),
+            A::Smudge => Some(Tool::Smudge),
+            A::Liquify => Some(Tool::Liquify),
+            A::Text => Some(Tool::Text),
+            A::Rectangle => Some(Tool::Rectangle),
+            A::Ellipse => Some(Tool::Ellipse),
+            A::RectSelect => Some(Tool::RectSelect),
+            A::Move => Some(Tool::Move),
+            A::Crop => Some(Tool::Crop),
+            _ => None,
+        };
+        if let Some(t) = tool {
+            self.tool = t;
+            return;
+        }
+        match action {
+            A::SwapColors => {
                 std::mem::swap(&mut self.fg, &mut self.bg);
                 if self.tool.brush_tool().is_some() {
                     self.brush.color = self.fg;
                 }
                 self.sync_picker_from_fg();
             }
-        });
-        let (ctrl, key_z, key_y, key_s, key_o, key_n, key_a, key_plus, key_minus, key_0) = ctx
-            .input(|i| {
-                (
-                    i.modifiers.ctrl,
-                    i.key_pressed(egui::Key::Z),
-                    i.key_pressed(egui::Key::Y),
-                    i.key_pressed(egui::Key::S),
-                    i.key_pressed(egui::Key::O),
-                    i.key_pressed(egui::Key::N),
-                    i.key_pressed(egui::Key::A),
-                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-                    i.key_pressed(egui::Key::Minus),
-                    i.key_pressed(egui::Key::Num0),
-                )
-            });
-        let typing_now = ctx.text_edit_focused();
-        if ctrl && key_z && !typing_now {
-            if ctx.input(|i| i.modifiers.shift) {
-                self.redo();
-            } else {
-                self.undo();
+            A::BrushSmaller => {
+                self.brush.size = (self.brush.size - 4.0).clamp(0.5, 500.0);
+                self.active_preset = None;
             }
-        }
-        if ctrl && key_y && !typing_now {
-            self.redo();
-        }
-        if ctrl && key_s && !typing_now {
-            let shift = ctx.input(|i| i.modifiers.shift);
-            let r = if shift {
-                self.do_save_as()
-            } else {
-                self.do_save()
-            };
-            if let Err(e) = r {
-                if !matches!(e, ForgeError::Cancelled) {
-                    self.error = Some(e.to_string());
-                }
-            } else {
-                let _ = std::fs::remove_file(crate::platform::recovery_file());
+            A::BrushLarger => {
+                self.brush.size = (self.brush.size + 4.0).clamp(0.5, 500.0);
+                self.active_preset = None;
             }
-        }
-        if ctrl && key_o && !typing_now {
-            let ctx2 = ctx.clone();
-            if let Err(e) = self.do_open(&ctx2) {
-                if !matches!(e, ForgeError::Cancelled) {
-                    self.error = Some(e.to_string());
+            A::Undo => self.undo(),
+            A::Redo => self.redo(),
+            A::Save | A::SaveAs => {
+                let r = if action == A::SaveAs {
+                    self.do_save_as()
+                } else {
+                    self.do_save()
+                };
+                if let Err(e) = r {
+                    if !matches!(e, ForgeError::Cancelled) {
+                        self.error = Some(e.to_string());
+                    }
                 }
             }
-        }
-        if ctrl && key_n && !typing_now {
-            self.show_new_doc = true;
-        }
-        if ctrl && key_a && !typing_now {
-            self.commit_transform();
-            self.selection = Some(Selection::rect(IRect::new(
-                0,
-                0,
-                self.doc.width,
-                self.doc.height,
-            )));
-            self.status = "Selected all.".into();
-        }
-        if ctrl && (key_plus || key_minus || key_0) {
-            if key_0 {
+            A::Open => {
+                if let Err(e) = self.do_open(ctx) {
+                    if !matches!(e, ForgeError::Cancelled) {
+                        self.error = Some(e.to_string());
+                    }
+                }
+            }
+            A::New => self.show_new_doc = true,
+            A::SelectAll => {
+                self.commit_transform();
+                self.selection = Some(Selection::rect(IRect::new(
+                    0,
+                    0,
+                    self.doc.width,
+                    self.doc.height,
+                )));
+                self.status = "Selected all.".into();
+            }
+            A::ZoomIn => self.zoom = (self.zoom * 1.2).clamp(0.05, 16.0),
+            A::ZoomOut => self.zoom = (self.zoom / 1.2).clamp(0.05, 16.0),
+            A::ZoomReset => {
                 self.zoom = 1.0;
                 self.pan = Vec2::ZERO;
-            } else if key_plus {
-                self.zoom = (self.zoom * 1.2).clamp(0.05, 16.0);
-            } else {
-                self.zoom = (self.zoom / 1.2).clamp(0.05, 16.0);
             }
+            A::Copy => self.copy_selection(false),
+            A::Cut => self.copy_selection(true),
+            A::Paste => self.paste_clipboard(),
+            _ => {}
         }
-        let (lb, rb) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::OpenBracket),
-                i.key_pressed(egui::Key::CloseBracket),
-            )
+    }
+
+    /// While a shortcut is being rebound, the next key press becomes its binding.
+    /// Returns true when the capture consumed this frame's input.
+    fn capture_rebinding(&mut self, ctx: &egui::Context) -> bool {
+        let Some(action) = self.rebinding else {
+            return false;
+        };
+        let press = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((*key, *modifiers)),
+                _ => None,
+            })
         });
-        if lb && !typing_now {
-            self.brush.size = (self.brush.size - 4.0).clamp(0.5, 500.0);
-            self.active_preset = None;
+        let Some((key, modifiers)) = press else {
+            return true;
+        };
+        self.rebinding = None;
+        if key == egui::Key::Escape {
+            self.status = "Rebind cancelled.".into();
+        } else if key == egui::Key::Delete {
+            self.settings.keymap.set(action, None);
+            self.status = format!("{} is now unbound.", action.label());
+        } else if crate::keymap::is_reserved(key) {
+            self.status = format!("{} is reserved and cannot be bound.", key.name());
+        } else {
+            let binding = crate::keymap::Binding::from_press(key, modifiers);
+            self.status = format!("{} bound to {}.", action.label(), binding.label());
+            self.settings.keymap.set(action, Some(binding));
         }
-        if rb && !typing_now {
-            self.brush.size = (self.brush.size + 4.0).clamp(0.5, 500.0);
-            self.active_preset = None;
+        save_settings(&self.settings);
+        true
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Only a live text edit should swallow keys — clicking a regular
+        // widget (button/slider/combo) also sets egui's memory focus, and
+        // using that would silently disable every shortcut afterwards.
+        self.pump_text_input(ctx);
+        if self.capture_rebinding(ctx) {
+            return;
         }
-        // Selection & clipboard keys.
-        let (esc, del, key_c, key_x, key_v, enter) = ctx.input(|i| {
+        let typing = ctx.text_edit_focused() || self.text_draft.is_some();
+        let typing_now = ctx.text_edit_focused();
+        let keymap = self.settings.keymap.clone();
+        let fired: Vec<crate::keymap::Action> = ctx.input(|i| {
+            use crate::keymap::Action;
+            let mut out: Vec<Action> = Action::ALL
+                .iter()
+                .copied()
+                .filter(|a| keymap.binding(*a).is_some_and(|b| b.pressed(i)))
+                .collect();
+            // Built-in aliases: Ctrl+Y redoes and Ctrl+Plus zooms in.
+            if i.modifiers.command && i.key_pressed(egui::Key::Y) && !out.contains(&Action::Redo) {
+                out.push(Action::Redo);
+            }
+            if i.modifiers.command
+                && i.key_pressed(egui::Key::Plus)
+                && !out.contains(&Action::ZoomIn)
+            {
+                out.push(Action::ZoomIn);
+            }
+            out
+        });
+        for action in fired {
+            let ctrl_bound = keymap.binding(action).is_some_and(|b| b.ctrl);
+            if (ctrl_bound && typing_now) || (!ctrl_bound && typing) {
+                continue;
+            }
+            self.run_shortcut(ctx, action);
+        }
+        // Selection keys. Escape, Delete and Enter are fixed and cannot be rebound.
+        let (esc, del, enter) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
-                i.key_pressed(egui::Key::C),
-                i.key_pressed(egui::Key::X),
-                i.key_pressed(egui::Key::V),
                 i.key_pressed(egui::Key::Enter),
             )
         });
+        // While a text draft is open these keys edit the text, not the selection.
+        let text_open = self.text_draft.is_some();
+        let (esc, del, enter) = (esc && !text_open, del && !text_open, enter && !text_open);
         // Esc first undoes an in-progress move/scale/rotate; a second Esc
         // (box back at identity) drops the selection.
         let xform_moved = self
@@ -4330,26 +5405,30 @@ impl DoodlApp {
             self.delete_selection();
         }
         if enter && !typing_now {
-            if self.xform_op.is_some() || self.persp_op.is_some() {
+            if self.tool == Tool::RectSelect
+                && matches!(
+                    self.select_shape,
+                    SelectionShape::Polygon | SelectionShape::Smooth
+                )
+                && !self.poly_points.is_empty()
+            {
+                self.close_poly_points();
+            } else if self.xform_op.is_some() || self.persp_op.is_some() {
                 self.commit_transform();
             } else if self.tool == Tool::Crop && self.crop_rect.is_some() {
                 self.apply_crop();
             }
         }
-        if ctrl && key_c && !typing_now {
-            self.copy_selection(false);
-        }
-        if ctrl && key_x && !typing_now {
-            self.copy_selection(true);
-        }
-        if ctrl && key_v && !typing_now {
-            self.paste_clipboard();
-        }
     }
 
     fn menu_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
+        use egui::containers::menu::{MenuButton, MenuConfig};
+        // Menus stay open while you click toggles, sliders and presets inside
+        // them; they close on a click outside. File and Help hold one-shot
+        // commands (dialogs, quit), so they keep the close-on-click default.
+        let stay_open = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::MenuBar::new().config(stay_open).ui(ui, |ui| {
+            MenuButton::new("File").config(MenuConfig::new()).ui(ui, |ui| {
                 if ui.button("New…  (Ctrl+N)").clicked() {
                     self.show_new_doc = true;
                 }
@@ -4361,14 +5440,9 @@ impl DoodlApp {
                     }
                 }
                 if ui.button("Save  (Ctrl+S)").clicked() {
-                    match self.do_save() {
-                        Ok(()) => {
-                            let _ = std::fs::remove_file(crate::platform::recovery_file());
-                        }
-                        Err(e) => {
-                            if !matches!(e, ForgeError::Cancelled) {
-                                self.error = Some(e.to_string());
-                            }
+                    if let Err(e) = self.do_save() {
+                        if !matches!(e, ForgeError::Cancelled) {
+                            self.error = Some(e.to_string());
                         }
                     }
                 }
@@ -4380,25 +5454,8 @@ impl DoodlApp {
                     }
                 }
                 ui.separator();
-                if ui.button("Export PNG…").clicked() {
-                    self.commit_transform();
-                    if let Some(p) = crate::platform::pick_export_png() {
-                        let p = ensure_ext(p, "png");
-                        match crate::formats::export_png(&self.doc, &p) {
-                            Ok(()) => self.status = format!("Exported {}", p.display()),
-                            Err(e) => self.error = Some(e.to_string()),
-                        }
-                    }
-                }
-                if ui.button("Export JPEG…").clicked() {
-                    self.commit_transform();
-                    if let Some(p) = crate::platform::pick_export_jpeg() {
-                        let p = ensure_ext(p, "jpg");
-                        match crate::formats::export_jpeg(&self.doc, &p, 90) {
-                            Ok(()) => self.status = format!("Exported {}", p.display()),
-                            Err(e) => self.error = Some(e.to_string()),
-                        }
-                    }
+                if ui.button("Export…").clicked() {
+                    self.show_export = true;
                 }
                 ui.separator();
                 if ui.button("Import reference image…").clicked() {
@@ -4527,6 +5584,15 @@ impl DoodlApp {
                 if ui.button("Perspective").clicked() {
                     self.begin_perspective();
                 }
+                ui.menu_button("Filters", |ui| {
+                    for (label, kind) in FILTER_PRESETS {
+                        if ui.button(label).clicked() {
+                            self.apply_pixel_filter(label, move |px, w, h| {
+                                crate::filters::apply(kind, px, w, h)
+                            });
+                        }
+                    }
+                });
                 if ui.button("Flip Horizontal").clicked() {
                     self.commit_transform();
                     let before = self.doc.clone();
@@ -4655,12 +5721,13 @@ impl DoodlApp {
                 ui.separator();
                 if ui.button("Settings…").clicked() {
                     self.show_settings = true;
+                    ui.close();
                 }
                 ui.separator();
                 ui.checkbox(&mut self.perf, "Performance overlay")
                     .on_hover_text("Show frame/composite/upload timings in the status bar");
             });
-            ui.menu_button("Help", |ui| {
+            MenuButton::new("Help").config(MenuConfig::new()).ui(ui, |ui| {
                 if ui.button("Welcome").clicked() {
                     self.show_welcome = true;
                 }
@@ -4695,6 +5762,11 @@ impl DoodlApp {
                         Tool::Rectangle,
                         Tool::Ellipse,
                         Tool::Fill,
+                        Tool::Gradient,
+                        Tool::MagicWand,
+                        Tool::Smudge,
+                        Tool::Liquify,
+                        Tool::Text,
                         Tool::Eyedropper,
                         Tool::RectSelect,
                         Tool::Move,
@@ -4793,19 +5865,70 @@ impl DoodlApp {
                     self.crop_origin = None;
                 }
             }
-            if self.tool.is_shape() {
+            if self.tool.is_shape() && self.tool != Tool::Gradient {
                 ui.checkbox(&mut self.shape_fill, "Fill")
                     .on_hover_text("Paint a solid shape instead of an outline");
                 ui.weak("Shift: square / circle").on_hover_text(
                     "Hold Shift while dragging a rectangle or ellipse to constrain proportions",
                 );
             }
-            if self.tool == Tool::Fill {
+            if self.tool == Tool::Fill || self.tool == Tool::MagicWand {
                 ui.separator();
                 ui.label("Tolerance");
                 ui.add(egui::Slider::new(&mut self.fill_tolerance, 0.0..=100.0).suffix("%"))
                     .on_hover_text(
                         "How close a colour must be to the clicked pixel to fill. 0% fills only identical pixels.",
+                    );
+            }
+            if self.tool == Tool::MagicWand {
+                ui.checkbox(&mut self.wand_contiguous, "Contiguous")
+                    .on_hover_text("Select only pixels connected to the clicked pixel");
+            }
+            if self.tool == Tool::Gradient {
+                ui.separator();
+                let bar = gradient_preview_bar(ui, &self.gradient_stops);
+                let bar = bar.on_hover_text("Click to edit the gradient colours");
+                egui::Popup::from_toggle_button_response(&bar)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| self.gradient_editor(ui));
+                ui.selectable_value(&mut self.gradient_radial, false, "Linear");
+                ui.selectable_value(&mut self.gradient_radial, true, "Radial");
+                ui.weak("Drag on the canvas").on_hover_text(
+                    "Drag from where the first colour starts to where the second ends. \
+                     Clipped to the selection.",
+                );
+            }
+            if self.tool == Tool::Smudge {
+                ui.separator();
+                ui.label("Strength");
+                ui.add(egui::Slider::new(&mut self.smudge_strength, 0.0..=100.0).suffix("%"))
+                    .on_hover_text("How strongly each stamp drags paint along the stroke");
+            }
+            if self.tool == Tool::Liquify {
+                ui.separator();
+                ui.label("Mode");
+                egui::ComboBox::from_id_salt("liquify_mode")
+                    .selected_text(liquify_mode_label(self.liquify_mode))
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            LiquifyMode::Push,
+                            LiquifyMode::TwirlCw,
+                            LiquifyMode::TwirlCcw,
+                            LiquifyMode::Bloat,
+                            LiquifyMode::Pucker,
+                        ] {
+                            ui.selectable_value(&mut self.liquify_mode, m, liquify_mode_label(m));
+                        }
+                    });
+                ui.label("Strength");
+                ui.add(egui::Slider::new(&mut self.liquify_strength, 0.0..=100.0).suffix("%"));
+            }
+            if self.tool == Tool::Text {
+                ui.separator();
+                ui.label("Size");
+                ui.add(egui::Slider::new(&mut self.text_size, 6.0..=400.0).suffix(" px"))
+                    .on_hover_text(
+                        "Font size in canvas pixels. Click the canvas, type, then click elsewhere or press Esc to place the text.",
                     );
             }
             ui.separator();
@@ -4874,6 +5997,11 @@ impl DoodlApp {
                 Tool::Rectangle,
                 Tool::Ellipse,
                 Tool::Fill,
+                Tool::Gradient,
+                Tool::MagicWand,
+                Tool::Smudge,
+                Tool::Liquify,
+                Tool::Text,
                 Tool::Eyedropper,
                 Tool::RectSelect,
                 Tool::Move,
@@ -4897,28 +6025,67 @@ impl DoodlApp {
         });
         ui.separator();
         if !rail {
+            // Two independent scroll areas: the brush list on top, the brush
+            // controls below. The FG/BG row at the very bottom stays visible.
+            let total = (ui.available_height() - 58.0).max(120.0);
+            // Controls take their natural height; the list gets the rest but
+            // never less than ~3 rows. Only a very short window makes the
+            // controls scroll.
+            let want_controls = if self.brush_controls_h > 0.0 {
+                self.brush_controls_h + 4.0
+            } else {
+                total * 0.5
+            };
+            let list_h = (total - want_controls - 10.0).max(110.0).min(total - 60.0);
+            let scroll_src = egui::scroll_area::ScrollSource {
+                drag: egui::scroll_area::DragScroll::Never,
+                ..Default::default()
+            };
             egui::ScrollArea::vertical()
-                .id_salt("left_scroll")
+                .id_salt("brush_list_scroll")
+                .max_height(list_h)
                 .auto_shrink([false, false])
-                .scroll_source(egui::scroll_area::ScrollSource {
-                    drag: egui::scroll_area::DragScroll::Never,
-                    ..Default::default()
-                })
+                .scroll_source(scroll_src)
                 .show(ui, |ui| {
                     self.brush_section(ui);
+                });
+            ui.separator();
+            let out = egui::ScrollArea::vertical()
+                .id_salt("brush_controls_scroll")
+                .max_height((total - list_h - 10.0).max(60.0))
+                .auto_shrink([false, true])
+                .scroll_source(scroll_src)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    self.brush_controls(ui);
                     ui.separator();
                     self.stabilizer_section(ui);
                 });
+            let measured = out.content_size.y;
+            if (measured - self.brush_controls_h).abs() > 0.5 {
+                self.brush_controls_h = measured;
+                ui.ctx().request_repaint();
+            }
         }
         ui.separator();
-        // Photoshop-style FG/BG swatches, always visible at bottom-left.
+        // FG/BG swatches, always visible at the bottom-left.
         if rail {
             // Stack the swatches instead of overflowing with labels.
             ui.vertical_centered(|ui| {
-                let fg_before = self.fg;
+                let (fg_before, bg_before) = (self.fg, self.bg);
                 ui.color_edit_button_srgba_unmultiplied(&mut self.fg);
                 ui.color_edit_button_srgba_unmultiplied(&mut self.bg);
-                if self.fg != fg_before {
+                if icon_button(
+                    ui,
+                    egui::include_image!("../assets/icons/swap.svg"),
+                    Color32::from_gray(200),
+                    "Swap foreground and background (X)",
+                )
+                .clicked()
+                {
+                    std::mem::swap(&mut self.fg, &mut self.bg);
+                }
+                if self.fg != fg_before || self.bg != bg_before {
                     self.brush.color = self.fg;
                     self.active_preset = None;
                     self.sync_picker_from_fg();
@@ -4926,27 +6093,28 @@ impl DoodlApp {
             });
             return;
         }
-        let fg_before = self.fg;
+        let (fg_before, bg_before) = (self.fg, self.bg);
         ui.horizontal(|ui| {
             ui.label("FG");
             ui.color_edit_button_srgba_unmultiplied(&mut self.fg);
             ui.label("BG");
             ui.color_edit_button_srgba_unmultiplied(&mut self.bg);
-            if self.fg != fg_before {
-                self.brush.color = self.fg;
-                self.active_preset = None;
-                self.sync_picker_from_fg();
-            }
-            if ui
-                .small_button("X")
-                .on_hover_text("Swap FG/BG (X)")
-                .clicked()
+            if icon_button(
+                ui,
+                egui::include_image!("../assets/icons/swap.svg"),
+                Color32::from_gray(200),
+                "Swap foreground and background (X)",
+            )
+            .clicked()
             {
                 std::mem::swap(&mut self.fg, &mut self.bg);
-                self.brush.color = self.fg;
-                self.sync_picker_from_fg();
             }
         });
+        if self.fg != fg_before || self.bg != bg_before {
+            self.brush.color = self.fg;
+            self.active_preset = None;
+            self.sync_picker_from_fg();
+        }
         ui.monospace(format!(
             "#{:02X}{:02X}{:02X}",
             self.fg[0], self.fg[1], self.fg[2]
@@ -5025,22 +6193,10 @@ impl DoodlApp {
         }
     }
 
-    /// Brush presets, size quick-pick, texture, tips. Lives under the tools.
+    /// Brush presets and imported packs. Lives in its own scroll area, apart
+    /// from the brush controls below it.
     fn brush_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("Brushes");
-        // Sliders track the sidebar instead of keeping egui's default 100 px
-        // track, which pushed their values past the panel edge when narrow.
-        ui.spacing_mut().slider_width = (ui.available_width() - 130.0).clamp(36.0, 200.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Size");
-            for s in [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
-                let sel = (self.brush.size - s).abs() < 0.5;
-                if ui.selectable_label(sel, format!("{s:.0}")).clicked() {
-                    self.brush.size = s;
-                    self.active_preset = None;
-                }
-            }
-        });
         // Iterate by index and only clone the one preset the user clicks.
         // Deep-cloning the whole list every frame (a tip can be tens of KB)
         // was what made this panel crawl at a few frames per second.
@@ -5123,9 +6279,26 @@ impl DoodlApp {
                 }
             }
         }
-        // Live stroke preview beside the brushes: arched stroke with a
-        // 0→1→0 pressure ramp so the taper reads at a glance.
-        ui.label("Stroke preview (pressure taper)");
+    }
+
+    /// Size quick-pick, stroke preview, texture/jitter/spacing and tips.
+    fn brush_controls(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Brush");
+        // Sliders track the sidebar instead of keeping egui's default 100 px
+        // track, which pushed their values past the panel edge when narrow.
+        ui.spacing_mut().slider_width = (ui.available_width() - 130.0).clamp(36.0, 200.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Size");
+            for s in [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
+                let sel = (self.brush.size - s).abs() < 0.5;
+                if ui.selectable_label(sel, format!("{s:.0}")).clicked() {
+                    self.brush.size = s;
+                    self.active_preset = None;
+                }
+            }
+        });
+        // Live stroke preview: arched stroke with a 0→1→0 pressure ramp so the
+        // taper reads at a glance.
         let eraser = matches!(self.tool, Tool::Eraser);
         let sig = brush_preview_sig(&self.brush).wrapping_add(eraser as u64);
         if self.preview_sig != sig || self.preview_tex.is_none() {
@@ -5137,7 +6310,8 @@ impl DoodlApp {
             self.preview_sig = sig;
         }
         if let Some(tex) = &self.preview_tex {
-            ui.image((tex.id(), Vec2::new(132.0, 40.0)));
+            ui.image((tex.id(), Vec2::new(132.0, 32.0)))
+                .on_hover_text("Stroke preview with a pressure taper");
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -5193,10 +6367,13 @@ impl DoodlApp {
             self.pressure_controls(ui);
         }
         ui.separator();
-        ui.heading("Tips");
-        ui.weak("PNG stamps — free tip sets from the web work.");
-        ui.horizontal(|ui| {
-            if ui.small_button("Import PNG…").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Tip");
+            if ui
+                .small_button("Import PNG…")
+                .on_hover_text("PNG stamps: free tip sets from the web work")
+                .clicked()
+            {
                 self.import_brush_tip();
             }
             let has_tip = self.brush.tip.is_some();
@@ -5240,10 +6417,10 @@ impl DoodlApp {
                 ui.label(format!("{} ({}x{})", tip.name, tip.w, tip.h));
             });
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .small_button("Bundle…")
-                .on_hover_text("Import .dbrush bundle or Krita .kpp preset")
+                .on_hover_text("Import .dbrush bundle or .kpp preset")
                 .clicked()
             {
                 self.import_brush_bundle();
@@ -5455,8 +6632,8 @@ impl DoodlApp {
                     if ui
                         .button("Install brushes…")
                         .on_hover_text(
-                            "Import .dbrush (or legacy .cfbrush), Krita .kpp, Photoshop .abr, Procreate \
-                             .brush/.brushset, Clip Studio .sut or a PNG tip stamp",
+                            "Import .dbrush (or legacy .cfbrush), .kpp, .abr, \
+                             .brush/.brushset, .sut or a PNG tip stamp",
                         )
                         .clicked()
                     {
@@ -5583,31 +6760,6 @@ impl DoodlApp {
     /// swatches, eyedropper, preset, FG/BG swap).
     fn sync_picker_from_fg(&mut self) {
         self.picker_hsv = rgb_to_hsv(self.fg[0], self.fg[1], self.fg[2]);
-    }
-
-    /// Push the current foreground to the front of the recent-colours list.
-    /// Called only when the pointer is up, so a wheel drag records its final
-    /// colour, not every intermediate one.
-    fn note_recent_color(&mut self) {
-        let c = [self.fg[0], self.fg[1], self.fg[2]];
-        push_recent_color(&mut self.recent_colors, c);
-    }
-
-    /// Clickable swatch chips: fixed defaults followed by recent colours.
-    fn swatch_row(&mut self, ui: &mut egui::Ui) {
-        let current = [self.fg[0], self.fg[1], self.fg[2]];
-        let mut picked: Option<[u8; 3]> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-            for c in DEFAULT_SWATCHES.iter().chain(self.recent_colors.iter()) {
-                if swatch_button(ui, *c, *c == current).clicked() {
-                    picked = Some(*c);
-                }
-            }
-        });
-        if let Some([r, g, b]) = picked {
-            self.set_fg_rgb(r, g, b);
-        }
     }
 
     fn color_model_tabs(&mut self, ui: &mut egui::Ui) {
@@ -5813,16 +6965,12 @@ impl DoodlApp {
                 self.set_fg_rgb_keep_hsv(nr, ng, nb);
             }
         });
-        self.swatch_row(ui);
-        if !down {
-            self.note_recent_color();
-        }
     }
 
     /// Stabilizer: smoothing for shaky strokes, Off/Low/Med/High + slider.
     fn stabilizer_section(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Stabilizer");
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.label("Smooth");
             for (name, v) in [("Off", 0.0), ("Low", 0.2), ("Med", 0.45), ("High", 0.7)] {
                 let sel = (self.brush.stabilizer - v).abs() < 0.03;
                 if ui.selectable_label(sel, name).clicked() {
@@ -5937,6 +7085,7 @@ impl DoodlApp {
         }
         ui.separator();
         let is_group = self.doc.layers[idx].is_group;
+        let is_adjust = self.doc.layers[idx].adjust.is_some();
         let in_group = self.doc.layers[idx].parent.is_some();
         if is_group {
             if ui.button("Ungroup").clicked() {
@@ -5946,7 +7095,7 @@ impl DoodlApp {
             if ui.button("Remove from group").clicked() {
                 self.layer_edit("Remove from group", |d| d.move_out_of_group(idx));
             }
-        } else {
+        } else if !is_adjust {
             if ui.button("New group").clicked() {
                 self.layer_edit("New group", |d| d.new_group(idx).map(|_| ()));
             }
@@ -5956,6 +7105,37 @@ impl DoodlApp {
                     self.layer_edit("Add to group", |d| d.move_into_group(idx, marker_id));
                 }
             }
+        }
+
+        if is_adjust {
+            if ui.button("Edit adjustment…").clicked() {
+                self.open_adjust_edit(idx);
+            }
+        } else {
+            ui.menu_button("Add adjustment layer", |ui| {
+                let presets = [
+                    ("Brightness / contrast", FilterKind::BrightnessContrast { brightness: 0.0, contrast: 0.0 }),
+                    ("Hue / saturation", FilterKind::HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0 }),
+                    ("Levels", FilterKind::Levels { black: 0, white: 255, gamma: 1.0 }),
+                    ("Invert", FilterKind::Invert),
+                    ("Desaturate", FilterKind::Desaturate),
+                ];
+                for (label, kind) in presets {
+                    if ui.button(label).clicked() {
+                        self.layer_edit("Add adjustment layer", |d| {
+                            d.add_adjustment_layer(kind, None).map(|_| ())
+                        });
+                        let at = self.doc.active;
+                        if self.doc.layers.get(at).is_some_and(|l| l.adjust.is_some())
+                            && kind != FilterKind::Invert
+                            && kind != FilterKind::Desaturate
+                        {
+                            self.open_adjust_edit(at);
+                        }
+                        ui.close();
+                    }
+                }
+            });
         }
 
         ui.menu_button("Mask", |ui| {
@@ -5984,7 +7164,7 @@ impl DoodlApp {
                 self.layer_edit("Invert mask", |d| d.invert_mask(idx));
             }
             if ui
-                .add_enabled(!is_group, egui::Button::new("Apply (bake into pixels)"))
+                .add_enabled(!is_group && !is_adjust, egui::Button::new("Apply (bake into pixels)"))
                 .clicked()
             {
                 self.layer_edit("Apply mask", |d| d.apply_mask(idx));
@@ -5993,16 +7173,23 @@ impl DoodlApp {
                 self.layer_edit("Remove mask", |d| d.remove_mask(idx));
             }
         });
-        let can_clip = self.doc.can_clip_to_below(idx);
+        let can_clip = self.doc.can_clip_to_below(idx) && !is_adjust;
         let mut clip = self.doc.layers[idx].clip_to_below;
         if ui
             .add_enabled(can_clip || clip, egui::Checkbox::new(&mut clip, "Clip to layer below"))
             .on_disabled_hover_text(
-                "Needs a plain layer directly beneath it (not a group, and in the same group).",
+                "Needs a plain layer directly beneath it (not a group, an adjustment layer, or in a different group).",
             )
             .changed()
         {
             self.layer_edit("Clip to layer below", |d| d.set_clip_to_below(idx, clip));
+        }
+        let mut lock = self.doc.layers[idx].alpha_lock;
+        if ui
+            .add_enabled(!is_group && !is_adjust, egui::Checkbox::new(&mut lock, "Lock transparent pixels"))
+            .changed()
+        {
+            self.layer_edit("Alpha lock", |d| d.set_alpha_lock(idx, lock));
         }
         ui.separator();
         if ui.button("Rename…").clicked() {
@@ -6026,11 +7213,18 @@ impl DoodlApp {
         // nested resizable Panel kept stealing the whole height, so this is a
         // plain measured split instead.
         let avail_h = ui.available_height();
-        let dock_h = (avail_h * 0.38).clamp(150.0, 360.0);
-        let hist_h = (avail_h * 0.22).clamp(120.0, 220.0);
-        let top_h = (avail_h - dock_h - hist_h - 12.0).max(60.0);
+        // Colour takes what its content needs (measured last frame) so the
+        // HEX/RGB/alpha rows stay reachable; layers keep a usable minimum.
+        let hist_h = (avail_h * 0.18).clamp(96.0, 180.0);
+        let layers_min = 170.0;
+        let want_h = if self.color_content_h > 0.0 {
+            self.color_content_h + 4.0
+        } else {
+            430.0
+        };
+        let top_h = want_h.min(avail_h - layers_min - hist_h - 12.0).max(80.0);
 
-        egui::ScrollArea::vertical()
+        let color_out = egui::ScrollArea::vertical()
             .id_salt("right_scroll")
             .max_height(top_h)
             // Never let a drag on the wheel/sliders scroll the panel: egui
@@ -6041,18 +7235,29 @@ impl DoodlApp {
                 ..Default::default()
             })
             .show(ui, |ui| {
-        ui.heading("Color");
-        ui.separator();
-        if ui
-            .color_edit_button_srgba_unmultiplied(&mut self.fg)
-            .changed()
-        {
-            self.brush.color = self.fg;
-            self.sync_picker_from_fg();
-        }
+                ui.heading("Color");
+                ui.separator();
                 self.color_model_tabs(ui);
                 self.color_picker_ui(ui);
                 ui.separator();
+                // Sliders track the sidebar width so the value boxes stay inside it.
+                ui.spacing_mut().slider_width = (ui.available_width() - 90.0).clamp(36.0, 220.0);
+                let mut rgb = [self.fg[0], self.fg[1], self.fg[2]];
+                for (label, v) in ["R", "G", "B"].into_iter().zip(rgb.iter_mut()) {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([14.0, 18.0], egui::Label::new(label));
+                        ui.add(egui::Slider::new(v, 0..=255));
+                    });
+                }
+                if rgb != [self.fg[0], self.fg[1], self.fg[2]] {
+                    self.fg[..3].copy_from_slice(&rgb);
+                    self.brush.color = self.fg;
+                    self.sync_picker_from_fg();
+                }
+                ui.horizontal(|ui| {
+                    ui.add_sized([14.0, 18.0], egui::Label::new("A"));
+                    ui.add(egui::Slider::new(&mut self.fg[3], 0..=255));
+                });
                 ui.horizontal(|ui| {
                     ui.label("HEX");
                     let mut hex = crate::common::rgba_to_hex(self.fg);
@@ -6066,29 +7271,8 @@ impl DoodlApp {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
-                    let mut r = self.fg[0];
-                    let mut g = self.fg[1];
-                    let mut b = self.fg[2];
-                    ui.label("R");
-                    ui.add(egui::DragValue::new(&mut r));
-                    ui.label("G");
-                    ui.add(egui::DragValue::new(&mut g));
-                    ui.label("B");
-                    ui.add(egui::DragValue::new(&mut b));
-                    if (r, g, b) != (self.fg[0], self.fg[1], self.fg[2]) {
-                        self.fg[0] = r;
-                        self.fg[1] = g;
-                        self.fg[2] = b;
-                        self.brush.color = self.fg;
-                        self.sync_picker_from_fg();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Alpha");
-                    ui.add(egui::Slider::new(&mut self.fg[3], 0..=255));
-                });
             });
+        self.color_content_h = color_out.content_size.y;
         ui.separator();
         ui.add_space(2.0);
         self.history_panel(ui, hist_h);
@@ -6101,15 +7285,15 @@ impl DoodlApp {
     /// applied step below it, then the undone steps greyed out. Clicking a row
     /// jumps to that state by undoing or redoing the steps in between.
     fn history_panel(&mut self, ui: &mut egui::Ui, panel_h: f32) {
-        let labels: Vec<String> = self
+        let steps: Vec<(String, Option<String>)> = self
             .history
-            .undo_labels()
+            .undo_steps()
             .into_iter()
-            .chain(self.history.redo_labels())
-            .map(String::from)
+            .chain(self.history.redo_steps())
+            .map(|(l, n)| (l.to_string(), n.map(String::from)))
             .collect();
         let cur = self.history.len();
-        let total = labels.len();
+        let total = steps.len();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("History").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6117,11 +7301,13 @@ impl DoodlApp {
                     "{:.1} MB",
                     self.history.memory_bytes() as f32 / 1_048_576.0
                 ));
+                ui.weak(format!("{cur} of {total} steps · "));
             });
         });
         let bar_h = 34.0;
         let list_h = (panel_h - 26.0 - bar_h - 8.0).max(40.0);
         let mut jump: Option<usize> = None;
+        let mut name_req: Option<(usize, Option<String>)> = None;
         egui::ScrollArea::vertical()
             .id_salt("history_scroll")
             .max_height(list_h)
@@ -6142,7 +7328,15 @@ impl DoodlApp {
                 for j in 0..=total {
                     let applied = j <= cur;
                     let is_cur = j == cur;
-                    let text = if j == 0 { "Original" } else { labels[j - 1].as_str() };
+                    let (text, name) = if j == 0 {
+                        ("Original".to_string(), None)
+                    } else {
+                        steps[j - 1].clone()
+                    };
+                    let shown = match &name {
+                        Some(n) => format!("{n}  ·  {text}"),
+                        None => text,
+                    };
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::new(w, 22.0), egui::Sense::click());
                     if is_cur {
@@ -6159,13 +7353,17 @@ impl DoodlApp {
                     } else {
                         ui.visuals().weak_text_color()
                     };
+                    let mut rich = egui::RichText::new(shown).color(color);
+                    if name.is_some() {
+                        rich = rich.strong();
+                    }
                     let mut text_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(rect.shrink2(Vec2::new(5.0, 1.0)))
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     text_ui.add(
-                        egui::Label::new(egui::RichText::new(text).color(color))
+                        egui::Label::new(rich)
                             .truncate()
                             .selectable(false)
                             .sense(egui::Sense::hover()),
@@ -6176,8 +7374,30 @@ impl DoodlApp {
                     if resp.clicked() && !is_cur {
                         jump = Some(j);
                     }
+                    if j >= 1 && j <= cur {
+                        let idx = j - 1;
+                        if resp.secondary_clicked() {
+                            self.history_name_draft = name.clone().unwrap_or_default();
+                        }
+                        resp.context_menu(|ui| {
+                            ui.label("Checkpoint name");
+                            ui.text_edit_singleline(&mut self.history_name_draft);
+                            if ui.button("Save checkpoint").clicked() {
+                                let t = self.history_name_draft.trim();
+                                if !t.is_empty() {
+                                    name_req = Some((idx, Some(t.to_string())));
+                                }
+                            }
+                            if name.is_some() && ui.button("Remove checkpoint").clicked() {
+                                name_req = Some((idx, None));
+                            }
+                        });
+                    }
                 }
             });
+        if let Some((idx, name)) = name_req {
+            self.history.set_step_name(idx, name);
+        }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(self.history.can_undo(), |ui| {
                 if ui.button("Undo").clicked() {
@@ -6259,14 +7479,14 @@ impl DoodlApp {
                         (l.id, l.gen, l.name.clone(), l.visible, l.opacity, l.blend)
                     };
                     // Refresh cached thumbnail when the layer changed.
-                    let (is_group, in_group, has_mask, members) = {
+                    let (is_group, in_group, has_mask, members, is_adjust) = {
                         let l = &self.doc.layers[idx];
                         let members = if l.is_group {
                             self.doc.layers.iter().filter(|m| m.parent == Some(l.id)).count()
                         } else {
                             0
                         };
-                        (l.is_group, l.parent.is_some(), l.mask.is_some(), members)
+                        (l.is_group, l.parent.is_some(), l.mask.is_some(), members, l.adjust.is_some())
                     };
                     let rebuild = self.thumbs.get(&id).map(|e| e.gen != gen).unwrap_or(true);
                     if rebuild {
@@ -6424,6 +7644,8 @@ impl DoodlApp {
                     };
                     let base = if is_group {
                         format!("Group · {members} layer{}", if members == 1 { "" } else { "s" })
+                    } else if is_adjust {
+                        "Adjustment".to_string()
                     } else if (opacity - 1.0).abs() < 0.005 && blend == BlendMode::Normal {
                         "Image".to_string()
                     } else {
@@ -6844,6 +8066,7 @@ impl DoodlApp {
         );
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
         let over_image = pointer_pos.map(|p| img_rect.contains(p)).unwrap_or(false);
+        self.paint_text_draft(ui, img_rect);
         self.paint_grid_and_rulers(
             ui,
             full,
@@ -6925,7 +8148,8 @@ impl DoodlApp {
             || self.show_new_doc
             || self.show_shortcuts
             || self.show_about
-            || self.show_licences
+            || self.show_export
+            || self.adjust_edit.is_some()
             || self.confirm_pending.is_some()
             || self.rename_target.is_some();
         // The canvas surface is only usable when the pointer is over the
@@ -6970,6 +8194,9 @@ impl DoodlApp {
             None
         };
         let cur = latest.map(|p| to_canvas(img_rect, zoom, p));
+        if press.is_some() && self.tool != Tool::Text {
+            self.commit_text_draft();
+        }
         let persp_owns_press = persp_was_open
             && self.drive_perspective(press, cur, released_edge, primary_down, zoom);
         let xform_owns_press = persp_owns_press
@@ -7010,6 +8237,7 @@ impl DoodlApp {
         // Abort any in-flight canvas work the moment the pointer is captured
         // by UI again — otherwise a stroke keeps painting under a menu.
         if !canvas_usable {
+            self.commit_pixel_stroke();
             if self.active_stroke.is_some() {
                 let label = self.brush_stroke_label();
                 self.end_stroke(label);
@@ -7031,6 +8259,10 @@ impl DoodlApp {
             self.end_stroke(label);
         }
 
+        if self.pixel_stroke.is_some() && (released_edge || !primary_down) {
+            self.commit_pixel_stroke();
+        }
+
         if !popup_blocked && !dialog_open && !self.panning && !space_down && self.tool.brush_tool().is_some() {
             if pressed_on_canvas {
                 if let Some(cc) = self.cursor_canvas {
@@ -7041,6 +8273,16 @@ impl DoodlApp {
                     self.extend_stroke(cc, pressure);
                 } else if let Some(p) = pointer_pos {
                     self.extend_stroke(to_canvas(img_rect, zoom, p), pressure);
+                }
+            }
+        } else if !popup_blocked && !dialog_open && !self.panning && !space_down && self.tool.is_pixel_stroke() {
+            if pressed_on_canvas {
+                if let Some(cc) = self.cursor_canvas {
+                    self.begin_pixel_stroke(cc, pressure);
+                }
+            } else if primary_down && self.pixel_stroke.is_some() {
+                if let Some(cc) = self.cursor_canvas {
+                    self.stamp_pixel_stroke(cc, pressure);
                 }
             }
         } else if !popup_blocked && !dialog_open && !self.panning && !space_down && self.tool.is_shape() {
@@ -7199,6 +8441,10 @@ impl DoodlApp {
             if released_edge && self.move_op.is_some() {
                 self.end_move();
             }
+        } else if self.tool == Tool::Text && pressed_on_canvas {
+            if let Some((x, y)) = self.cursor_canvas {
+                self.text_click(x, y);
+            }
         } else if self.tool == Tool::Eyedropper && pressed_on_canvas {
             if let Some((x, y)) = self.cursor_canvas {
                 if let Some(c) = self.doc.sample_composite(x as i32, y as i32) {
@@ -7209,6 +8455,10 @@ impl DoodlApp {
                         format!("Picked #{:02X}{:02X}{:02X} a={}", c[0], c[1], c[2], c[3]);
                     self.tool = Tool::Brush;
                 }
+            }
+        } else if self.tool == Tool::MagicWand && pressed_on_canvas {
+            if let Some((x, y)) = self.cursor_canvas {
+                self.magic_wand_at(x as i32, y as i32);
             }
         } else if self.tool == Tool::Fill && pressed_on_canvas {
             if let Some((x, y)) = self.cursor_canvas {
@@ -7289,6 +8539,26 @@ impl DoodlApp {
                         egui::Stroke::new(w.max(1.5), fg),
                     ));
                 }
+                Tool::Gradient => {
+                    let (a, b) = (to_screen(d.start), to_screen(d.end));
+                    let stops = crate::filters::sorted_stops(&self.gradient_stops);
+                    let painter = ui.painter();
+                    if self.gradient_radial {
+                        painter.circle_stroke(
+                            a,
+                            (b - a).length(),
+                            egui::Stroke::new(1.5, Color32::from_white_alpha(170)),
+                        );
+                    }
+                    painter.line_segment([a, b], egui::Stroke::new(4.0, Color32::BLACK));
+                    painter.line_segment([a, b], egui::Stroke::new(2.0, Color32::WHITE));
+                    for (pos, c) in stops {
+                        let p = a + (b - a) * pos;
+                        painter.circle_filled(p, 7.0, Color32::BLACK);
+                        painter.circle_filled(p, 5.5, Color32::WHITE);
+                        painter.circle_filled(p, 4.0, Color32::from_rgb(c[0], c[1], c[2]));
+                    }
+                }
                 _ => {}
             }
             ctx.request_repaint();
@@ -7296,12 +8566,17 @@ impl DoodlApp {
 
         // Selection: live drafts + marching ants (outline-based so every
         // shape — rect, ellipse, lasso, polygon, smooth — marches correctly).
-        let ants_phase = ctx.input(|i| (i.time * 18.0 % 14.0) as f32);
+        let ants_phase = if ctx.global_style().animation_time == 0.0 { 0.0 } else { ctx.input(|i| (i.time * 18.0 % 14.0) as f32) };
         let to_screen_pt =
             |c: (f32, f32)| img_rect.min + Vec2::new(c.0 * self.zoom, c.1 * self.zoom);
         let ants_outline = |painter: &egui::Painter, pts: &[(f32, f32)]| {
-            let sp: Vec<egui::Pos2> = pts.iter().map(|&c| to_screen_pt(c)).collect();
-            paint_marching_polyline(painter, &sp, true, ants_phase);
+            for ring in pts.split(|p| p.0.is_nan()) {
+                if ring.len() < 2 {
+                    continue;
+                }
+                let sp: Vec<egui::Pos2> = ring.iter().map(|&c| to_screen_pt(c)).collect();
+                paint_marching_polyline(painter, &sp, true, ants_phase);
+            }
         };
         if let Some((a, b)) = &self.select_draft {
             let r = Self::normalize_drag(*a, *b, false);
@@ -7573,6 +8848,44 @@ impl DoodlApp {
         }
     }
 
+    /// Compact pen readout for the status bar plus the driver diagnostics
+    /// (shown on hover) that used to crowd it.
+    fn pen_status_text(&self) -> (String, String) {
+        let d = crate::platform_win::pen_debug();
+        let mut detail = format!(
+            "pointer type {} | pen mask {:#x} | raw pressure {} | axis max {} | props {}",
+            d.pointer_type, d.pen_mask, d.raw_pressure, d.pointer_axis_max, d.pointer_props
+        );
+        if d.wintab {
+            detail.push_str(&format!(
+                "\nWintab raw {} | span {} | packets {}",
+                d.wintab_raw, d.wintab_span, d.wintab_packets
+            ));
+        }
+        let wt = crate::platform_win::pen_wintab_status();
+        if !wt.is_empty() {
+            detail.push_str(&format!("\nWintab: {wt}"));
+        }
+        let short = match self.last_pressure {
+            Some(p) => match self.pen_tilt {
+                Some((tx, ty)) if crate::pressure_available() => {
+                    format!("Pen {p:.2} · tilt {tx:.0}/{ty:.0}")
+                }
+                _ => format!("Pen {p:.2}"),
+            },
+            None if !crate::platform_win::pen_hook_installed() => "Pen: unavailable".into(),
+            None if crate::platform_win::pen_packet_count() == 0 => {
+                if crate::platform_win::pen_other_packet_count() > 0 {
+                    detail.push_str("\nMouse/touch packets arrive but no pen input: Windows Ink may be off.");
+                }
+                "Pen: not detected".into()
+            }
+            None if !crate::platform_win::pen_has_pressure() => "Pen: no pressure data".into(),
+            None => "Pen: ready".into(),
+        };
+        (short, detail)
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(format!("{}x{}", self.doc.width, self.doc.height));
@@ -7588,75 +8901,8 @@ impl DoodlApp {
                 }
             }
             ui.separator();
-            match self.last_pressure {
-                Some(p) => {
-                    let live = crate::pressure_available();
-                    // Compact driver diagnostic makes tablet issues
-                    // self-evident: pointer type, pen mask, raw pressure.
-                    let d = crate::platform_win::pen_debug();
-                    let t = match d.pointer_type {
-                        3 => "P",
-                        -2 => "noPen",
-                        _ => "?",
-                    };
-                    let wt = if d.wintab {
-                        format!(
-                            " wintab raw={} span={} n={}",
-                            d.wintab_raw, d.wintab_span, d.wintab_packets
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let diag = format!(
-                        "[{} mask={:#x} raw={} axis={} props={}{}]",
-                        t, d.pen_mask, d.raw_pressure, d.pointer_axis_max, d.pointer_props, wt
-                    );
-                    match self.pen_tilt {
-                        Some((tx, ty)) if live => {
-                            ui.label(format!("pressure {p:.2} pen tilt {tx:.0}/{ty:.0} {diag}"));
-                        }
-                        _ if live => {
-                            ui.label(format!("pressure {p:.2} pen {diag}"));
-                        }
-                        _ => {
-                            ui.label(format!("pressure {p:.2} {diag}"));
-                        }
-                    }
-                }
-                None => {
-                    if !crate::platform_win::pen_hook_installed() {
-                        ui.label("pen: hook not installed");
-                    } else if crate::platform_win::pen_packet_count() == 0 {
-                        let other = crate::platform_win::pen_other_packet_count();
-                        if other > 0 {
-                            ui.label(format!(
-                                "pen: {other} mouse/touch packets but no pen input — Windows Ink is off"
-                            ));
-                        } else {
-                            ui.label("pen: no packets");
-                        }
-                    } else if !crate::platform_win::pen_has_pressure() {
-                        ui.label("pen: pen seen but driver reports NO pressure");
-                    } else {
-                        ui.label("pen: awaiting fresh sample");
-                    }
-                    // Say exactly how far the Wintab path got, so a missing
-                    // pressure reading is diagnosable without guessing.
-                    let wt = crate::platform_win::pen_wintab_status();
-                    if !wt.is_empty() {
-                        ui.label(format!("wintab: {wt}"));
-                    }
-                    // Axis values persist across contacts, so this stays
-                    // readable with the pen lifted.
-                    let d = crate::platform_win::pen_debug();
-                    if d.pointer_props != 0 || d.pointer_axis_max != 0 {
-                        ui.label(format!(
-                            "pen axis={} props={}",
-                            d.pointer_axis_max, d.pointer_props
-                        ));
-                    }
-                }
-            }
+            let (pen_short, pen_detail) = self.pen_status_text();
+            ui.label(pen_short).on_hover_text(pen_detail);
             ui.separator();
             ui.label(format!(
                 "Layer {} / {}",
@@ -7732,6 +8978,7 @@ impl DoodlApp {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Appearance");
+                    ui.checkbox(&mut self.settings.reduce_motion, "Reduce motion").on_hover_text("Disable animations. Windows animation preferences are also respected.");
                     ui.horizontal(|ui| {
                         ui.label("Theme");
                         let mut t = self.settings.theme;
@@ -7937,15 +9184,37 @@ impl DoodlApp {
                         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.36), egui::pos2(1.0, 0.732));
                         ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
                     }
+                    ui.set_width(340.0);
                     ui.label("A focused raster painting studio for Windows.");
-                    ui.separator();
-                    ui.label("• Left-drag to paint · Middle-drag to pan · Wheel to zoom");
-                    ui.label("• B brush · E eraser · L/U/O shapes · M select · V move · C crop");
-                    ui.label("• I picker · H hand · [ ] brush size · Del clears selection");
-                    ui.label("• Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+S save");
-                    ui.separator();
+                    ui.add_space(4.0);
+                    egui::Grid::new("welcome_tips")
+                        .num_columns(2)
+                        .spacing([14.0, 3.0])
+                        .show(ui, |ui| {
+                            for (keys, what) in [
+                                ("B  E  L/U/O", "Brush, eraser, shapes"),
+                                ("M  V  C  H  I", "Select, move, crop, hand, picker"),
+                                ("[  ]", "Brush size"),
+                                ("Middle-drag · Wheel", "Pan · zoom"),
+                                ("Ctrl+Z · Ctrl+Shift+Z", "Undo · redo"),
+                                ("Ctrl+S", "Save"),
+                            ] {
+                                ui.label(egui::RichText::new(keys).strong());
+                                ui.weak(what);
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Start painting").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Start painting").strong().color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0, 120, 190)),
+                            )
+                            .clicked()
+                        {
                             self.show_welcome = false;
                         }
                         if ui.button("New document…").clicked() {
@@ -7983,11 +9252,15 @@ impl DoodlApp {
                     });
                     if !self.recent.is_empty() {
                         ui.separator();
-                        ui.label("Recent:");
+                        ui.label(egui::RichText::new("Recent").strong());
                         let recent = self.recent.clone();
                         for r in recent.iter().take(5) {
-                            if ui.link(r).clicked() {
-                                let p = PathBuf::from(r);
+                            let p = PathBuf::from(r);
+                            let name = p
+                                .file_name()
+                                .map_or_else(|| r.clone(), |n| n.to_string_lossy().into_owned());
+                            let resp = ui.link(name).on_hover_text(r.as_str());
+                            if resp.clicked() {
                                 match self.open_path(&p, ctx) {
                                     Ok(()) => self.show_welcome = false,
                                     Err(e) => self.error = Some(e.to_string()),
@@ -8054,36 +9327,163 @@ impl DoodlApp {
                 });
         }
 
+        if self.show_export {
+            let mut run = false;
+            egui::Window::new("Export")
+                .open(&mut self.show_export)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.export_format, ExportFormat::Png, "PNG (keeps transparency)");
+                        ui.radio_value(&mut self.export_format, ExportFormat::Jpeg, "JPEG (flattened)");
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut self.export_scale_pct, 10..=400)
+                            .suffix(" %")
+                            .text("Scale"),
+                    );
+                    if self.export_format == ExportFormat::Jpeg {
+                        ui.add(
+                            egui::Slider::new(&mut self.export_jpeg_quality, 1..=100)
+                                .text("JPEG quality"),
+                        );
+                    }
+                    let scale = self.export_scale_pct as f32 / 100.0;
+                    let ow = ((self.doc.width as f32 * scale).round() as u32).max(1);
+                    let oh = ((self.doc.height as f32 * scale).round() as u32).max(1);
+                    ui.label(format!("Output: {ow} × {oh} px"));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Quick scale:");
+                        for pct in [50u32, 100, 200] {
+                            if ui.small_button(format!("{pct}%")).clicked() {
+                                self.export_scale_pct = pct;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.button("Export…").clicked() {
+                        run = true;
+                    }
+                });
+            if run {
+                self.run_export();
+            }
+        }
+
         if self.show_shortcuts {
+            let keymap = self.settings.keymap.clone();
+            let rebinding = self.rebinding;
+            let mut start_capture = None;
+            let mut reset_one = None;
+            let mut reset_all = false;
             egui::Window::new("Keyboard shortcuts")
                 .open(&mut self.show_shortcuts)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    egui::Grid::new("shortcuts").show(ui, |ui| {
-                        for (k, a) in [
-                            ("B / P / E", "Brush / Pencil / Eraser"),
-                            ("L / U / O", "Line / Rectangle / Ellipse (Shift: constrain)"),
-                            ("G / I / H", "Fill / Picker / Hand"),
-                            ("M / V / C", "Select / Move / Crop"),
-                            ("Enter", "Close polygon / apply transform or crop"),
-                            ("Del / Esc", "Delete selection / reset transform, then clear selection"),
-                            ("Ctrl+C / X / V", "Copy / cut / paste selection"),
-                            ("[  ]", "Brush size down / up"),
-                            ("X", "Swap foreground / background"),
-                            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
-                            ("Ctrl+N / Ctrl+O", "New / open"),
-                            ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
-                            ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom in / out / 100%"),
-                            ("Middle-drag / Space+drag", "Pan canvas"),
-                            ("Mouse wheel", "Zoom toward cursor"),
-                            ("Esc", "Close dialog"),
-                        ] {
-                            ui.monospace(k);
-                            ui.label(a);
-                            ui.end_row();
-                        }
-                    });
+                    ui.weak("Click Change, then press the new key. Esc cancels, Del unbinds.");
+                    ui.weak("Fixed: Enter, Esc, Del/Backspace. Middle-drag or Space+drag pans; mouse wheel zooms.");
+                    if ui.button("Reset all to defaults").clicked() {
+                        reset_all = true;
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("shortcuts")
+                                .num_columns(4)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    for action in crate::keymap::Action::ALL.iter().copied() {
+                                        ui.label(action.label());
+                                        let text = if rebinding == Some(action) {
+                                            "Press a key…".to_string()
+                                        } else {
+                                            keymap
+                                                .binding(action)
+                                                .map_or("Unbound".to_string(), |b| b.label())
+                                        };
+                                        ui.monospace(text);
+                                        if ui.button("Change").clicked() {
+                                            start_capture = Some(action);
+                                        }
+                                        let reset = ui.add_enabled(
+                                            !keymap.is_default(action),
+                                            egui::Button::new("Reset"),
+                                        );
+                                        if reset.clicked() {
+                                            reset_one = Some(action);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                 });
+            if !self.show_shortcuts {
+                self.rebinding = None;
+            }
+            if let Some(action) = start_capture {
+                self.rebinding = Some(action);
+                self.status = format!("Press a key for {}.", action.label());
+            }
+            if let Some(action) = reset_one {
+                self.settings.keymap.reset_one(action);
+                save_settings(&self.settings);
+            }
+            if reset_all {
+                self.settings.keymap.reset_all();
+                save_settings(&self.settings);
+            }
+        }
+
+        if let Some(edit) = self.adjust_edit {
+            match self.doc.layers.iter().position(|l| l.id == edit.id) {
+                None => self.adjust_edit = None,
+                Some(idx) => {
+                    let live = self.doc.layers[idx].adjust.unwrap_or(edit.before);
+                    let mut current = live;
+                    let mut open = true;
+                    // Some(true) = Done, Some(false) = Cancel.
+                    let mut choice: Option<bool> = None;
+                    egui::Window::new("Adjustment layer")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .open(&mut open)
+                        .show(ctx, |ui| {
+                            ui.set_min_width(260.0);
+                            adjust_controls(ui, &mut current);
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Done").clicked() {
+                                    choice = Some(true);
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    choice = Some(false);
+                                }
+                            });
+                        });
+                    if choice == Some(false) {
+                        self.cancel_adjust_edit();
+                    } else if choice == Some(true) || !open {
+                        // The live preview is already in the document. Put the
+                        // original back, then commit the change as one undo step.
+                        let _ = self.doc.set_adjustment(idx, edit.before);
+                        if current != edit.before {
+                            self.layer_edit("Adjust layer", |d| d.set_adjustment(idx, current));
+                        }
+                        self.adjust_edit = None;
+                        self.mark_composite_dirty();
+                    } else if current != live {
+                        if let Err(e) = self.doc.set_adjustment(idx, current) {
+                            self.status = e.to_string();
+                        }
+                        self.mark_composite_dirty();
+                    }
+                }
+            }
         }
 
         if self.show_about {
@@ -8104,7 +9504,7 @@ impl DoodlApp {
                     if ui.button("View licences").clicked() {
                         open_licences = true;
                     }
-                    ui.weak("Credits: brushkit by Paweł Woźniak (MIT) for ABR and Procreate brush decoding · Inter (OFL) and Ubuntu/Hack fonts · Wintab pressure API (LCS/Telegraphics).");
+                    ui.weak("Credits: brushkit by Paweł Woźniak (MIT) for ABR and .brush/.brushset decoding · Inter (OFL) and Ubuntu/Hack fonts · Wintab (Wacom; portions LCS/Telegraphics) pressure API.");
                 });
             if open_licences {
                 self.show_licences = true;
@@ -8149,16 +9549,12 @@ impl DoodlApp {
                         ui.label("You have unsaved changes. Save before exiting?");
                         ui.horizontal(|ui| {
                             if ui.button("Save & exit").clicked() {
+                                self.confirm_pending = None;
                                 match self.do_save() {
                                     Ok(()) => {
-                                        let _ =
-                                            std::fs::remove_file(crate::platform::recovery_file());
-                                        self.exit_confirmed = true;
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                        self.confirm_pending = None;
+                                        self.exit_after_job = true;
                                     }
                                     Err(ForgeError::Cancelled) => {
-                                        self.confirm_pending = None;
                                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                                     }
                                     Err(e) => self.error = Some(e.to_string()),
@@ -8237,25 +9633,6 @@ mod tests {
             scale: (1.0, 1.0),
             rot: 0.0,
         }
-    }
-
-    #[test]
-    fn recent_colors_never_repeat() {
-        let mut recent = Vec::new();
-        push_recent_color(&mut recent, [10, 20, 30]);
-        push_recent_color(&mut recent, [200, 100, 50]);
-        push_recent_color(&mut recent, [10, 20, 30]);
-        assert_eq!(recent, vec![[10, 20, 30], [200, 100, 50]]);
-        push_recent_color(&mut recent, [0, 0, 0]);
-        assert_eq!(recent.len(), 2, "starter swatches are not repeated as recents");
-        for i in 0..40u8 {
-            push_recent_color(&mut recent, [i, 1, 2]);
-        }
-        assert_eq!(recent.len(), RECENT_COLORS_MAX);
-        let mut seen = recent.clone();
-        seen.sort();
-        seen.dedup();
-        assert_eq!(seen.len(), recent.len());
     }
 
     #[test]

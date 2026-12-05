@@ -101,10 +101,18 @@ impl Cmd {
     }
 }
 
+/// One entry on the undo or redo stack. `name` is a user-given checkpoint and
+/// travels with the entry through undo/redo.
+#[derive(Debug, Clone)]
+struct Step {
+    cmd: Cmd,
+    name: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct UndoStack {
-    undo: Vec<Cmd>,
-    redo: Vec<Cmd>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     limit: usize,
     bytes: usize,
 }
@@ -152,21 +160,40 @@ impl UndoStack {
     }
 
     pub fn undo_label(&self) -> Option<&str> {
-        self.undo.last().map(|c| c.label())
+        self.undo.last().map(|s| s.cmd.label())
     }
 
     pub fn redo_label(&self) -> Option<&str> {
-        self.redo.last().map(|c| c.label())
+        self.redo.last().map(|s| s.cmd.label())
     }
 
-    /// Labels of applied steps, oldest first.
-    pub fn undo_labels(&self) -> Vec<&str> {
-        self.undo.iter().map(|c| c.label()).collect()
+    /// Applied steps, oldest first: `(label, checkpoint name)`.
+    pub fn undo_steps(&self) -> Vec<(&str, Option<&str>)> {
+        self.undo
+            .iter()
+            .map(|s| (s.cmd.label(), s.name.as_deref()))
+            .collect()
     }
 
-    /// Labels of undone steps, in the order they would be redone.
-    pub fn redo_labels(&self) -> Vec<&str> {
-        self.redo.iter().rev().map(|c| c.label()).collect()
+    /// Undone steps in the order they would be redone: `(label, checkpoint name)`.
+    pub fn redo_steps(&self) -> Vec<(&str, Option<&str>)> {
+        self.redo
+            .iter()
+            .rev()
+            .map(|s| (s.cmd.label(), s.name.as_deref()))
+            .collect()
+    }
+
+    /// Name (`Some`) or un-name (`None`) the applied step at `index`, where 0 is
+    /// the oldest. Returns false when no applied step has that index.
+    pub fn set_step_name(&mut self, index: usize, name: Option<String>) -> bool {
+        match self.undo.get_mut(index) {
+            Some(step) => {
+                step.name = name;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -185,7 +212,7 @@ impl UndoStack {
                 break;
             }
             let oldest = self.undo.remove(0);
-            self.bytes = self.bytes.saturating_sub(oldest.bytes());
+            self.bytes = self.bytes.saturating_sub(oldest.cmd.bytes());
         }
         // Redo history is dropped on new edits (see push), so no limit needed
         // beyond clearing; still cap it for safety.
@@ -196,7 +223,7 @@ impl UndoStack {
 
     fn push_cmd(&mut self, cmd: Cmd) {
         self.bytes += cmd.bytes();
-        self.undo.push(cmd);
+        self.undo.push(Step { cmd, name: None });
         self.redo.clear();
         self.enforce();
     }
@@ -288,7 +315,7 @@ impl UndoStack {
     }
 
     pub fn undo(&mut self, doc: &mut Document) -> ForgeResult<String> {
-        let cmd = self
+        let Step { cmd, name } = self
             .undo
             .pop()
             .ok_or_else(|| ForgeError::History("Nothing to undo".into()))?;
@@ -320,7 +347,7 @@ impl UndoStack {
         // eviction; redo entries are bounded by count. Keep it simple: add back
         // bytes so memory accounting stays conservative).
         self.bytes += cmd.bytes();
-        self.redo.push(cmd);
+        self.redo.push(Step { cmd, name });
         // Recompute bytes conservatively to avoid drift.
         self.recompute_bytes();
         doc.mark_dirty();
@@ -328,7 +355,7 @@ impl UndoStack {
     }
 
     pub fn redo(&mut self, doc: &mut Document) -> ForgeResult<String> {
-        let cmd = self
+        let Step { cmd, name } = self
             .redo
             .pop()
             .ok_or_else(|| ForgeError::History("Nothing to redo".into()))?;
@@ -357,15 +384,15 @@ impl UndoStack {
         }
         self.bytes = self.bytes.saturating_sub(cmd.bytes());
         self.bytes += cmd.bytes();
-        self.undo.push(cmd);
+        self.undo.push(Step { cmd, name });
         self.recompute_bytes();
         doc.mark_dirty();
         Ok(label)
     }
 
     fn recompute_bytes(&mut self) {
-        self.bytes = self.undo.iter().map(|c| c.bytes()).sum::<usize>()
-            + self.redo.iter().map(|c| c.bytes()).sum::<usize>();
+        self.bytes = self.undo.iter().map(|s| s.cmd.bytes()).sum::<usize>()
+            + self.redo.iter().map(|s| s.cmd.bytes()).sum::<usize>();
     }
 }
 
@@ -379,6 +406,25 @@ mod tests {
         d.fill_active_layer([255, 0, 0, 255]);
         d.mark_saved();
         d
+    }
+
+    #[test]
+    fn checkpoint_name_survives_undo_redo() {
+        let mut doc = red_doc();
+        let mut hist = UndoStack::new();
+        let rect = IRect::new(0, 0, 2, 2);
+        let (_, before) = doc.get_rect(0, &rect).unwrap();
+        doc.put_rect(0, &rect, &[0u8; 16]).unwrap();
+        let (_, after) = doc.get_rect(0, &rect).unwrap();
+        assert!(hist.push_pixels("Brush", doc.layers[0].id, rect, before, after));
+        assert!(hist.set_step_name(0, Some("Sketch done".into())));
+        assert!(!hist.set_step_name(5, Some("missing".into())));
+        hist.undo(&mut doc).unwrap();
+        assert_eq!(hist.redo_steps(), vec![("Brush", Some("Sketch done"))]);
+        hist.redo(&mut doc).unwrap();
+        assert_eq!(hist.undo_steps(), vec![("Brush", Some("Sketch done"))]);
+        assert!(hist.set_step_name(0, None));
+        assert_eq!(hist.undo_steps(), vec![("Brush", None)]);
     }
 
     #[test]

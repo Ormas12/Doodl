@@ -143,6 +143,22 @@ pub fn pick_export_jpeg() -> Option<PathBuf> {
         .save_file()
 }
 
+#[allow(dead_code)]
+pub fn pick_open_palette() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Import palette")
+        .add_filter("GIMP palette", &["gpl"])
+        .pick_file()
+}
+
+#[allow(dead_code)]
+pub fn pick_save_palette() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export palette")
+        .add_filter("GIMP palette", &["gpl"])
+        .save_file()
+}
+
 /// Pick a PNG to import as a brush tip (alpha stamp). Any raster the
 /// `image` crate decodes is accepted; the tip builder decides how to
 /// derive the mask.
@@ -159,16 +175,16 @@ pub fn pick_brush_tip() -> Option<PathBuf> {
 /// with no open reader - see formats::unsupported_brush_error.
 pub fn pick_brush_bundle() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Import brush (dbrush / kpp / abr / Procreate)")
+        .set_title("Import brush (.dbrush / .kpp / .abr / .brush / .brushset / .sut)")
         .add_filter(
             "Supported brushes",
             &["dbrush", "cfbrush", "kpp", "abr", "brush", "brushset", "sut"],
         )
         .add_filter("Doodl brush", &["dbrush", "cfbrush"])
-        .add_filter("Krita preset", &["kpp"])
-        .add_filter("Photoshop pack", &["abr"])
-        .add_filter("Procreate", &["brush", "brushset"])
-        .add_filter("Clip Studio", &["sut"])
+        .add_filter("Preset", &["kpp"])
+        .add_filter("ABR brush pack", &["abr"])
+        .add_filter("Brush set", &["brush", "brushset"])
+        .add_filter("SUT sub-tool", &["sut"])
         .pick_file()
 }
 

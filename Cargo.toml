@@ -29,6 +29,7 @@ brushkit = "0.7"
 rusqlite = { version = "0.40", features = ["bundled"] }
 tar = "0.4"
 discord-rich-presence = "1.1"
+fontdue = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_Pointer", "Win32_UI_Controls", "Win32_System_LibraryLoader"] }

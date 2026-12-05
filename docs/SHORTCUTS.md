@@ -1,8 +1,8 @@
 # Keyboard Shortcuts
 
-Source of truth: `handle_shortcuts` in `src/app.rs`, plus the File / Edit / Layer / View
+Source of truth: the `Action` defaults in `src/keymap.rs`, dispatched by `handle_shortcuts` in `src/app.rs`, plus the File / Edit / Layer / View
 menus and the canvas handlers in `canvas_area`. Shortcuts are ignored while typing in a
-text field (`egui_wants_keyboard_input` guard), except where noted.
+text field (`egui_wants_keyboard_input` guard), except where noted. Users can rebind them (see Rebinding below).
 
 ## Tools
 
@@ -21,6 +21,11 @@ text field (`egui_wants_keyboard_input` guard), except where noted.
 | `C` | Crop | Drag a rect, or type X/Y/W/H in the top bar, then Apply |
 | `Enter` | Close polygon / smooth-curve selection |
 | `H` | Hand | Drag to pan (same as middle-drag) |
+| `D` | Gradient | Drag for a linear or radial gradient; click the gradient preview in the options bar to edit its colours |
+| `W` | Magic wand | Click to select by colour similarity on the active layer |
+| `F` | Smudge | Drag to smear pixels along the stroke (strength in the options bar) |
+| `Q` | Liquify | Drag to warp pixels (Push, Twirl CW/CCW, Bloat, Pucker) |
+| `T` | Text | Click to place a text block, type (Enter starts a new line), then Escape or click elsewhere to commit |
 
 ## Selection / clipboard
 
@@ -87,7 +92,10 @@ text field (`egui_wants_keyboard_input` guard), except where noted.
 |---|---|
 | `Esc` | Cancel move/shape/select drag, clear selection (explicit handler in `handle_shortcuts`; window dialogs still close via their own buttons) |
 
-## Gaps / mismatches vs the in-app shortcuts window
+## Rebinding
 
-- The in-app window now lists shape/select/move/clipboard rows; `Ctrl+Y` is shown in the Edit menu label alongside `Ctrl+Shift+Z`.
-- Redo works via both `Ctrl+Y` and `Ctrl+Shift+Z`.
+**Help → Keyboard shortcuts** lists every action with Change and Reset buttons, plus Reset all.
+Only changed bindings are saved, in `%APPDATA%\CanvasForge\settings.json`. Binding a key that
+another action uses unbinds that action. Matching is exact on modifiers, so `Shift+B` does not
+trigger Brush. Escape, Delete, Enter, Backspace and Tab are fixed. Plain-key shortcuts are blocked
+while typing. Ctrl shortcuts are blocked only while a text field has focus.

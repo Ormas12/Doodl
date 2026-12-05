@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{validate_dimensions, ForgeError, ForgeResult};
 use crate::document::{default_true, BlendMode, Document, Layer};
+use crate::filters::FilterKind;
 
 const NATIVE_VERSION: u32 = 1;
 
@@ -41,8 +42,11 @@ struct ManifestLayer {
     mask_enabled: bool,
     #[serde(default)]
     clip_to_below: bool,
+    #[serde(default)]
+    alpha_lock: bool,
+    #[serde(default)]
+    adjust: Option<FilterKind>,
 }
-
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
@@ -73,6 +77,8 @@ fn manifest_of(doc: &Document) -> Manifest {
                 has_mask: l.mask.is_some(),
                 mask_enabled: l.mask_enabled,
                 clip_to_below: l.clip_to_below,
+                alpha_lock: l.alpha_lock,
+                adjust: l.adjust,
             })
             .collect(),
     }
@@ -236,6 +242,8 @@ pub fn load_native(path: &Path) -> ForgeResult<Document> {
             mask,
             mask_enabled: ml.mask_enabled,
             clip_to_below: ml.clip_to_below,
+            alpha_lock: ml.alpha_lock,
+            adjust: ml.adjust,
         });
     }
     let mut doc = Document {
@@ -254,11 +262,30 @@ pub fn load_native(path: &Path) -> ForgeResult<Document> {
     Ok(doc)
 }
 
-/// Export the composited document to PNG (preserves alpha).
-pub fn export_png(doc: &Document, path: &Path) -> ForgeResult<()> {
+/// Composite the document and resample it by `scale` (1.0 = native size).
+fn composite_scaled(doc: &Document, scale: f32) -> ForgeResult<(u32, u32, Vec<u8>)> {
     doc.check_invariants()?;
     let comp = doc.composite();
+    if (scale - 1.0).abs() < 1e-4 {
+        return Ok((doc.width, doc.height, comp));
+    }
+    let nw = ((doc.width as f32 * scale).round() as u32).max(1);
+    let nh = ((doc.height as f32 * scale).round() as u32).max(1);
     let img: image::RgbaImage = image::RgbaImage::from_raw(doc.width, doc.height, comp)
+        .ok_or_else(|| ForgeError::Corrupt("composite invalid".into()))?;
+    let resized = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Lanczos3);
+    Ok((nw, nh, resized.into_raw()))
+}
+
+/// Export the composited document to PNG (preserves alpha).
+pub fn export_png(doc: &Document, path: &Path) -> ForgeResult<()> {
+    export_png_scaled(doc, path, 1.0)
+}
+
+/// PNG export resampled by `scale` (1.0 = native size).
+pub fn export_png_scaled(doc: &Document, path: &Path, scale: f32) -> ForgeResult<()> {
+    let (w, h, comp) = composite_scaled(doc, scale)?;
+    let img: image::RgbaImage = image::RgbaImage::from_raw(w, h, comp)
         .ok_or_else(|| ForgeError::Corrupt("composite invalid".into()))?;
     // Write via temp + rename. Use an explicit PNG encoder (temp files have
     // no .png extension, so `save` format-guessing would fail).
@@ -278,7 +305,7 @@ pub fn export_png(doc: &Document, path: &Path) -> ForgeResult<()> {
     {
         let f = File::create(&tmp)?;
         let enc = image::codecs::png::PngEncoder::new(f);
-        enc.write_image(&img, doc.width, doc.height, image::ExtendedColorType::Rgba8)
+        enc.write_image(&img, w, h, image::ExtendedColorType::Rgba8)
             .map_err(|e| ForgeError::Image(e.to_string()))?;
     }
     crate::platform::atomic_replace(&tmp, path)?;
@@ -287,10 +314,14 @@ pub fn export_png(doc: &Document, path: &Path) -> ForgeResult<()> {
 
 /// Export to JPEG (no alpha): composite over white (or doc background).
 pub fn export_jpeg(doc: &Document, path: &Path, quality: u8) -> ForgeResult<()> {
-    doc.check_invariants()?;
-    let comp = doc.composite();
+    export_jpeg_scaled(doc, path, quality, 1.0)
+}
+
+/// JPEG export at `quality` (1..=100) resampled by `scale` (1.0 = native size).
+pub fn export_jpeg_scaled(doc: &Document, path: &Path, quality: u8, scale: f32) -> ForgeResult<()> {
+    let (w, h, comp) = composite_scaled(doc, scale)?;
     let bg = doc.background.unwrap_or([255, 255, 255]);
-    let mut rgb = Vec::with_capacity(doc.width as usize * doc.height as usize * 3);
+    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
     for px in comp.chunks_exact(4) {
         let a = px[3] as f32 / 255.0;
         let r = (px[0] as f32 / 255.0 * a + bg[0] as f32 / 255.0 * (1.0 - a)) * 255.0;
@@ -300,7 +331,7 @@ pub fn export_jpeg(doc: &Document, path: &Path, quality: u8) -> ForgeResult<()> 
         rgb.push(g.round().clamp(0.0, 255.0) as u8);
         rgb.push(b.round().clamp(0.0, 255.0) as u8);
     }
-    let rgb_img: image::RgbImage = image::RgbImage::from_raw(doc.width, doc.height, rgb)
+    let rgb_img: image::RgbImage = image::RgbImage::from_raw(w, h, rgb)
         .ok_or_else(|| ForgeError::Corrupt("rgb composite invalid".into()))?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     let tmp: std::path::PathBuf = if let Some(p) = parent {
@@ -318,12 +349,7 @@ pub fn export_jpeg(doc: &Document, path: &Path, quality: u8) -> ForgeResult<()> 
     {
         let f = File::create(&tmp)?;
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(f, quality);
-        enc.encode(
-            &rgb_img,
-            doc.width,
-            doc.height,
-            image::ExtendedColorType::Rgb8,
-        )
+        enc.encode(&rgb_img, w, h, image::ExtendedColorType::Rgb8)
         .map_err(|e| ForgeError::Image(e.to_string()))?;
     }
     crate::platform::atomic_replace(&tmp, path)?;
@@ -518,8 +544,8 @@ pub fn unsupported_brush_error(path: &Path) -> ForgeError {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let msg = match ext.as_str() {
-        "tos" => "Tool-preset (.tos) files are legacy ComicStudio/MangaStudio/IllustStudio binaries (readable only by old x86 Clip Studio, nothing else). Workaround: export the tip as PNG from a compatible app and use Tips > Import PNG, then recreate size/opacity/spacing manually.",
-        _ => "Unsupported brush file. Doodl reads .dbrush bundles (and legacy .cfbrush), Krita .kpp presets, Photoshop .abr packs, Procreate .brush/.brushset, Clip Studio .sut, and PNG tip stamps.",
+        "tos" => "Tool-preset (.tos) files are legacy proprietary binaries (readable only by the original x86 app, nothing else). Workaround: export the tip as PNG from a compatible app and use Tips > Import PNG, then recreate size/opacity/spacing manually.",
+        _ => "Unsupported brush file. Doodl reads .dbrush bundles (and legacy .cfbrush), .kpp presets, .abr packs, .brush/.brushset, .sut, and PNG tip stamps.",
     };
     ForgeError::Unsupported(format!("{}: {}", path.display(), msg))
 }
@@ -827,7 +853,7 @@ fn import_abr(path: &Path) -> ForgeResult<BrushImport> {
     Ok(BrushImport {
         presets,
         report: format!(
-            "Photoshop .abr: {} brush{} imported (tip + spacing/size/pressure/jitter/color-dynamics mapped; dual-brush and airbrush flow do not transfer).{}",
+            ".abr: {} brush{} imported (tip + spacing/size/pressure/jitter/color-dynamics mapped; dual-brush and airbrush flow do not transfer).{}",
             mapped,
             if mapped == 1 { "" } else { "es" },
             skipped,
@@ -844,7 +870,7 @@ fn import_procreate(path: &Path, ext: &str) -> ForgeResult<BrushImport> {
     } else {
         brushkit::preview::preview_brush(&bytes, opts)
     }
-    .map_err(|e| ForgeError::Corrupt(format!("not a readable Procreate file: {e}")))?;
+    .map_err(|e| ForgeError::Corrupt(format!("not a readable .brush/.brushset file: {e}")))?;
     let mut presets = Vec::new();
     let mut skipped = 0usize;
     let mut settings_hits = 0usize;
@@ -879,7 +905,7 @@ fn import_procreate(path: &Path, ext: &str) -> ForgeResult<BrushImport> {
         }
         let (tw, th, alpha) = shrink_mask(bmp.width, bmp.height, &bmp.data);
         let name = if entry.name.is_empty() {
-            format!("Procreate {}", presets.len() + 1)
+            format!("Brush {}", presets.len() + 1)
         } else {
             entry.name.clone()
         };
@@ -916,7 +942,7 @@ fn import_procreate(path: &Path, ext: &str) -> ForgeResult<BrushImport> {
     }
     if presets.is_empty() {
         return Err(ForgeError::Corrupt(
-            "no usable Shape.png tips in this Procreate file".into(),
+            "no usable Shape.png tips in this brush file".into(),
         ));
     }
     let n = presets.len();
@@ -928,7 +954,7 @@ fn import_procreate(path: &Path, ext: &str) -> ForgeResult<BrushImport> {
     Ok(BrushImport {
         presets,
         report: format!(
-            "Procreate .{ext}: {n} brush{} imported ({settings_note}; {} skipped).",
+            ".{ext}: {n} brush{} imported ({settings_note}; {} skipped).",
             if n == 1 { "" } else { "es" },
             skipped,
         ),
@@ -1216,7 +1242,7 @@ fn import_sut(path: &Path) -> ForgeResult<BrushImport> {
         .query_row("SELECT NodeName FROM Node LIMIT 1", [], |r| {
             r.get::<_, String>(0)
         })
-        .unwrap_or_else(|_| "Clip Studio brush".into());
+        .unwrap_or_else(|_| "SUT brush".into());
 
     // Tables, Variant-ish ones first (column sets vary by version).
     let mut tables: Vec<String> = conn
@@ -1346,7 +1372,7 @@ fn import_sut(path: &Path) -> ForgeResult<BrushImport> {
             config: cfg,
         }],
         report: format!(
-            "Clip Studio .sut: tip {}; {found_params} numeric parameter(s) from the Variant table; {pressure}. CSP-only dynamics (dual brush, texture, mixer) do not transfer.",
+            ".sut: tip {}; {found_params} numeric parameter(s) from the Variant table; {pressure}. App-only dynamics (dual brush, texture, mixer) do not transfer.",
             if tip.is_some() { "imported" } else { "not found" },
         ),
     })
@@ -1389,7 +1415,7 @@ fn sut_png_to_tip(data: &[u8]) -> Option<BrushTip> {
     if w == 0 || h == 0 || w > 512 || h > 512 {
         return None;
     }
-    BrushTip::from_rgba("Clip Studio tip".into(), w, h, &img.into_raw())
+    BrushTip::from_rgba("SUT tip".into(), w, h, &img.into_raw())
 }
 
 /// Lenient Krita (.kpp) importer: collects every `name=value` attribute in
@@ -1398,7 +1424,7 @@ fn sut_png_to_tip(data: &[u8]) -> Option<BrushTip> {
 /// silently mis-mapped, and the mapping is reported back for the status bar.
 pub fn load_kpp(path: &Path) -> ForgeResult<ImportedBrush> {
     let text = std::fs::read_to_string(path).map_err(|_| {
-        ForgeError::Corrupt("cannot read .kpp as text (not a Krita XML preset?)".into())
+        ForgeError::Corrupt("cannot read .kpp as text (not an XML preset?)".into())
     })?;
     if text.len() > 4 * 1024 * 1024 {
         return Err(ForgeError::Corrupt(".kpp too large".into()));
@@ -1525,7 +1551,7 @@ pub fn load_kpp(path: &Path) -> ForgeResult<ImportedBrush> {
                     let stem = sibling
                         .file_stem()
                         .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Krita tip".into());
+                        .unwrap_or_else(|| "Preset tip".into());
                     tip = BrushTip::from_rgba(stem, w, h, &rgba.into_raw());
                 }
             }
@@ -1536,7 +1562,7 @@ pub fn load_kpp(path: &Path) -> ForgeResult<ImportedBrush> {
     }
     if mapped.is_empty() {
         return Err(ForgeError::Corrupt(
-            "no recognizable brush settings in this .kpp (not a Krita paintop preset?)".into(),
+            "no recognizable brush settings in this .kpp (not a paintop preset?)".into(),
         ));
     }
     cfg = cfg.sanitized();
@@ -1544,7 +1570,7 @@ pub fn load_kpp(path: &Path) -> ForgeResult<ImportedBrush> {
     let name = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Krita brush".into());
+        .unwrap_or_else(|| "Preset brush".into());
     Ok(ImportedBrush {
         preset: BrushPreset {
             name: name.clone(),
@@ -1552,7 +1578,7 @@ pub fn load_kpp(path: &Path) -> ForgeResult<ImportedBrush> {
             config: cfg,
         },
         report: format!(
-            "Krita '{}': mapped {} ({}) + {} ignored (Krita-only dynamics).",
+            "'{}': mapped {} ({}) + {} ignored (app-only dynamics).",
             name,
             mapped.len(),
             mapped.join(", "),
@@ -2022,7 +2048,7 @@ mod tests {
         assert!(r.presets[0].config.pressure_size);
         assert!(!r.presets[0].config.pressure_opacity);
         assert!(r.presets[0].config.tip.is_some());
-        assert!(r.report.contains("Clip Studio .sut"));
+        assert!(r.report.contains(".sut:"));
         // A non-SQLite file is rejected cleanly.
         let bad = dir.path().join("bad.sut");
         std::fs::write(&bad, b"definitely not a database").unwrap();

@@ -11,7 +11,15 @@ Single binary crate `canvasforge` (`src/main.rs` wires modules and opens the win
 | `brush` | `src/brush.rs` | `BrushTool`, `BrushConfig`, presets, `interpolate_points`, `smooth_point`, `apply_dab`, `build_dabs`, `flood_fill` |
 | `history` | `src/history.rs` | `UndoStack` (`Pixels` rect-diffs + `Structure` snapshots, 50-entry / 512 MB bounds) |
 | `perspective` | `src/perspective.rs` | Pure quad homography, quad validity, and coverage-masked warp (no UI) |
-| `formats` | `src/formats.rs` | `.doodl` save/load (legacy `.cfp` read), PNG/JPEG export, raster import |
+| `perspective` | `src/perspective.rs` | Pure quad homography, quad validity, and coverage-masked warp (no UI) |
+| `filters` | `src/filters.rs` | Pure pixel filters (`FilterKind`, `apply`, `is_pointwise`) and gradient fills (`gradient`); adjustment layers reuse `apply` |
+| `liquify` | `src/liquify.rs` | Pure liquify displacement field and warp (Push, Twirl CW/CCW, Bloat, Pucker) |
+| `smudge` | `src/smudge.rs` | Pure smudge brush: blends each stamp toward a pickup buffer carried along the stroke |
+| `magic_wand` | `src/magic_wand.rs` | Pure colour-similarity selection (`select` → `WandSelection`) |
+| `text` | `src/text.rs` | Text rasterization (`rasterize`, fontdue) and `composite_over` onto the layer |
+| `palette_io` | `src/palette_io.rs` | `.gpl` palette parse and write, hex helpers (not wired to the UI) |
+| `keymap` | `src/keymap.rs` | Rebindable shortcuts: `Action` defaults, `Binding`, overrides saved in settings |
+| `formats` | `src/formats.rs` | `.doodl` save/load (legacy `.cfp` read), PNG/JPEG export (including scaled and quality options), raster import |
 | `input` | `src/input.rs` | `DeviceKind`, `PointerSample`, `egui_pressure()` (currently `None`) |
 | `platform` | `src/platform.rs` | App dirs, autosave/recovery/recent paths, `atomic_replace`, `rfd` dialogs |
 | `discord` | `src/discord.rs` | Discord Rich Presence: worker thread owns the IPC pipe; the UI only publishes changes |
@@ -87,6 +95,11 @@ only upward-looking convenience and introduce no module cycle.
   Groups are composited into their own buffer (`draw_plan` / `layer_src`), then blended
   once with the marker's opacity, blend mode and mask. Masks are applied per layer in
   `blend_layer_full` / `blend_rect`.
+- **Adjustment layers**: `Layer::adjust` is `Some(FilterKind)` for a layer with a transparent
+  buffer and no painting. Its filter is applied to the composite beneath it in
+  `composite_rect` / `blend_layer_full` via `apply_adjust_rect`, which lerps RGB by
+  `opacity × mask` and leaves alpha alone. Only pointwise kinds (`filters::is_pointwise`) are
+  allowed. Clip, merge and group runs cannot cross an adjustment layer (`normalize_groups`).
 - Full-document `composite()` runs on every stroke end / structural edit and uploads the
   whole texture (`TextureOptions::NEAREST`) — correct and simple, but O(w·h·layers) per
   refresh with no tiling or partial upload yet.
@@ -186,9 +199,12 @@ pointer event -> screen_to_canvas -> smooth_point (stabilizer EMA)
   horizontal, or both; `App::mirror_x`/`mirror_y`, None = canvas centre), applied in
   `extend_stroke`/`end_stroke`. The axes are display state and are not saved. `mirror_grip`
   and `drive_mirror_drag` let the user drag them by a grip near the canvas edge.
-- **Swatches**: `recent_colors` holds the last settled colours. `note_recent_color` runs
-  when the picker is released and calls `push_recent_color`, which keeps each colour once and
-  skips starter swatches. `swatch_row` draws `DEFAULT_SWATCHES` followed by them.
+- **Gradient colours**: `gradient_stops` (position, RGBA) is edited in a popup opened by clicking
+  the gradient preview bar in the options bar (`gradient_editor`): draggable stops on a track,
+  opacity/colour/location of the selected stop, and a preset grid (`GRADIENT_PRESETS`).
+  `filters::gradient_stops` renders any number of stops.
+- **Menus**: the top-bar menus use `CloseOnClickOutside`, so clicking a toggle or slider inside
+  does not close them; File and Help keep close-on-click.
 - **Rulers and grid**: display-only, drawn by `paint_grid_and_rulers` on top of the
   canvas. Never written to pixels, exports, or the `.doodl` file.
 - **Reference image**: a `ReferenceImage` held on `App`, shown in its own window and
